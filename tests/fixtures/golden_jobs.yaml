@@ -1,0 +1,79 @@
+# Golden job fixtures for the v2 classification pipeline.
+#
+# Per docs/superpowers/specs/2026-06-23-jobsearch-v2-design.md#11.1
+#
+# Each entry has:
+#   - job: dict with company, title, description, location (the input)
+#   - expected: dict with fit (yes/no/maybe), gics_code (int or null),
+#               outcome (notify/reject/uncertain) — categorical only
+#
+# The test runner (tests/test_golden.py) uses a MOCKED LLM that returns
+# the expected fit/gics_code for all 3 passes, then asserts the
+# aggregated Decision matches. This is a regression guard against
+# changes to the orchestrator/aggregator that would break the pipeline.
+#
+# Per Q&A: the set is intentionally small (6 entries) — enough to cover
+# the key scenarios (notify, reject, uncertain, wrong-region, tech role
+# at finance firm, unknown company). Adding more entries is low-value
+# because the Hypothesis property tests in test_aggregator_properties.py
+# already cover the aggregator invariants exhaustively.
+---
+- job:
+    company: "Goldman Sachs"
+    title: "Summer Analyst - Investment Banking"
+    location: "Hong Kong"
+    description: "Join our investment banking division in Hong Kong. M&A, capital markets, equity research."
+  expected:
+    fit: "yes"
+    gics_code: 40203020  # Investment Banking & Brokerage
+    outcome: "notify"
+
+- job:
+    company: "Random Tech Startup"
+    title: "Video Content Creator Intern"
+    location: "Hong Kong"
+    description: "Create video content for our crypto platform. No finance experience required."
+  expected:
+    fit: "no"
+    gics_code: 45103020  # Application Software (wrong industry for finance)
+    outcome: "reject"
+
+- job:
+    company: "Unknown Fintech Co"
+    title: "Quant Researcher"
+    location: "Singapore"
+    description: "Quantitative research role. Python, statistics, machine learning."
+  expected:
+    fit: "maybe"          # Could go either way; unsure
+    gics_code: null
+    outcome: "uncertain"
+
+- job:
+    company: "Aegon"
+    title: "Insurance Operations Intern"
+    location: "Hong Kong"
+    description: "Insurance operations support. Claims processing, policy admin."
+  expected:
+    fit: "no"             # Operations role, not finance analyst
+    gics_code: 40301020  # Multi-line Insurance
+    outcome: "reject"
+
+- job:
+    company: "Goldman Sachs"
+    title: "IT Support Specialist"
+    location: "Hong Kong"
+    description: "Provide IT support to the trading floor. Windows, networking."
+  expected:
+    fit: "no"             # Tech role at finance firm — role mismatch
+    gics_code: 40203020
+    outcome: "reject"
+
+- job:
+    company: "Completely Unknown Company XYZ"
+    title: "Analyst"
+    location: "New York"
+    description: "A job at a company we've never heard of."
+  expected:
+    fit: null             # LLM returns null (can't classify unknown company)
+    gics_code: null
+    outcome: "uncertain"

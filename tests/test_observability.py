@@ -22,7 +22,6 @@ from src.observability import (
     check_consecutive_failures,
 )
 
-
 # --- RunTracker basic lifecycle ------------------------------------------
 
 
@@ -52,7 +51,7 @@ def test_run_tracker_records_started_and_finished_at(tmp_path):
     db_path = tmp_path / "jobs.db"
     setup_database(str(db_path))
 
-    with RunTracker(str(db_path)) as tracker:
+    with RunTracker(str(db_path)):
         time.sleep(0.01)  # ensure finished_at > started_at
 
     import sqlite3
@@ -129,9 +128,8 @@ def test_run_tracker_time_stage_helper(tmp_path):
     db_path = tmp_path / "jobs.db"
     setup_database(str(db_path))
 
-    with RunTracker(str(db_path)) as tracker:
-        with tracker.time_stage("scrape"):
-            time.sleep(0.05)  # ~50ms
+    with RunTracker(str(db_path)) as tracker, tracker.time_stage("scrape"):
+        time.sleep(0.05)  # ~50ms
 
     import sqlite3
     conn = sqlite3.connect(str(db_path))
@@ -175,13 +173,12 @@ def test_run_tracker_records_error_and_reraises(tmp_path):
 
 def test_run_tracker_db_error_during_persist_still_reraises(tmp_path):
     """Even if writing the run row fails, the original error is re-raised."""
-    import sqlite3
     db_path = tmp_path / "jobs.db"
     setup_database(str(db_path))
 
     raised = False
     try:
-        with RunTracker(str(db_path)) as tracker:
+        with RunTracker(str(db_path)):
             # Simulate an error before the tracker persists.
             raise ValueError("test error")
     except ValueError:

@@ -96,6 +96,7 @@ def classify_and_persist(
     prompt_builder: PromptBuilder,
     llm_caller: LLMCaller,
     n_passes: int = DEFAULT_N_PASSES,
+    max_llm_calls: int = 0,
 ) -> list[Decision]:
     """Run multi-pass classification for a batch of jobs and persist results.
 
@@ -125,6 +126,10 @@ def classify_and_persist(
         prompt_builder: callable(jobs, seed) -> user_prompt_string.
         llm_caller: callable(system, user) -> response_string.
         n_passes: number of sequential LLM passes per job (default 3).
+        max_llm_calls: cap on total LLM calls across all jobs in this run.
+            0 means no cap. When the budget is exhausted, remaining jobs
+            are skipped (their decision row is still written as 'uncertain'
+            so they surface for manual review / next-run retry).
 
     Returns:
         List of `Decision` objects, one per input job (in input order).
@@ -133,6 +138,7 @@ def classify_and_persist(
     if not jobs:
         return []
 
+    llm_calls_used = 0
     decisions: list[Decision] = []
     for job in jobs:
         job_id_str = job.get("id")
@@ -142,16 +148,35 @@ def classify_and_persist(
             )
             continue
 
+        # Budget check: if max_llm_calls is set and exhausted, mark remaining
+        # jobs as uncertain so they surface for manual review / next-run retry.
+        if max_llm_calls > 0 and llm_calls_used >= max_llm_calls:
+            logger.info(
+                f"max_llm_calls budget ({max_llm_calls}) exhausted — "
+                f"skipping LLM for job {job_id_str}"
+            )
+            decision = Decision(
+                outcome="uncertain",
+                rejection_reason="max_llm_calls_budget_exhausted",
+                num_passes=0,
+            )
+            decisions.append(decision)
+            save_decision(conn, job_id_str, decision, prompt_version, model)
+            _apply_decision_to_job(conn, job_id_str, decision)
+            continue
+
         # 1. Multi-pass LLM calls.
+        passes_this_job = min(n_passes, max_llm_calls - llm_calls_used) if max_llm_calls > 0 else n_passes
         verdicts: list[Verdict] = classify_multi_pass(
             jobs=[job],
             prompt_builder=prompt_builder,
             llm_caller=llm_caller,
-            system_prompt="",  # caller wires system prompt via prompt_builder if needed
-            n_passes=n_passes,
+            system_prompt="",
+            n_passes=passes_this_job,
             prompt_version=prompt_version,
             model=model,
         )
+        llm_calls_used += passes_this_job
 
         # 2. Aggregate.
         decision = aggregate_verdicts(verdicts)

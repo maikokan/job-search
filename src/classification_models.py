@@ -169,12 +169,21 @@ def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
     n = len(verdicts)
     fits = [v.fit for v in verdicts if v.fit is not None]
 
-    # Unanimous — fast path.
+    # Unanimous — fast path. Map the unanimous fit to an outcome:
+    #   yes   → notify  (all 3 passes say it's a fit)
+    #   no    → reject  (all 3 passes say it's not a fit)
+    #   maybe → uncertain (all 3 passes are unsure — surface for review)
     if fits and len(set(fits)) == 1:
-        outcome: Outcome = "notify" if fits[0] == "yes" else "reject"
+        unanimous = fits[0]
+        if unanimous == "yes":
+            outcome: Outcome = "notify"
+        elif unanimous == "no":
+            outcome = "reject"
+        else:  # "maybe"
+            outcome = "uncertain"
         return Decision(
             outcome=outcome,
-            aggregated_fit=fits[0],
+            aggregated_fit=unanimous,
             aggregated_gics_code=_majority_or_highest_confidence(verdicts, "gics_code"),  # type: ignore[arg-type]
             aggregated_role_relevant=all(
                 v.role_relevant for v in verdicts if v.role_relevant is not None

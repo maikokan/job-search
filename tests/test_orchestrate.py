@@ -354,3 +354,89 @@ def test_classify_and_persist_handles_all_garbage_passes(tmp_path):
     ).fetchone()[0]
     assert n == 3
     conn.close()
+
+
+def test_max_llm_calls_limits_passes(tmp_path):
+    """When max_llm_calls is set, jobs beyond the budget get 'uncertain'
+    with rejection_reason='max_llm_calls_budget_exhausted' and no LLM calls."""
+    db_path = tmp_path / "jobs.db"
+    conn = setup_database(str(db_path))
+    from src.db import job_id, store_job
+
+    for i in range(3):
+        store_job(conn, {
+            "title": f"Job {i}", "company": f"Co {i}", "location": "HK",
+            "url": f"http://x.com/limit{i}", "scraped_at": "2024-06-01T00:00:00",
+        })
+    conn.commit()
+
+    call_count = [0]
+
+    def counting_llm(system, user, **kw):
+        call_count[0] += 1
+        return json.dumps([{"index": 0, "code": 40203020, "fit": "yes",
+                            "fit_confidence": 0.9, "confidence": 0.9}])
+
+    decisions = classify_and_persist(
+        conn=conn,
+        jobs=[{"id": job_id(f"http://x.com/limit{i}")} for i in range(3)],
+        ai_config={"model": "m"},
+        prompt_version="v1",
+        model="m",
+        prompt_builder=lambda jobs, seed: "P",
+        llm_caller=counting_llm,
+        n_passes=3,
+        max_llm_calls=3,  # only 3 calls → first job gets 3, second job is over budget
+    )
+
+    assert len(decisions) == 3
+    # First job: 3 LLM calls, notify
+    assert decisions[0].outcome == "notify"
+    assert call_count[0] == 3
+    # Second and third: uncertain (budget exhausted)
+    assert decisions[1].outcome == "uncertain"
+    assert decisions[1].rejection_reason == "max_llm_calls_budget_exhausted"
+    assert decisions[2].outcome == "uncertain"
+    assert decisions[2].rejection_reason == "max_llm_calls_budget_exhausted"
+    # No more LLM calls beyond the first job's 3
+    assert call_count[0] == 3
+    conn.close()
+
+
+def test_max_llm_calls_zero_means_no_cap(tmp_path):
+    """max_llm_calls=0 (default) places no limit on LLM calls."""
+    db_path = tmp_path / "jobs.db"
+    conn = setup_database(str(db_path))
+    from src.db import job_id, store_job
+
+    for i in range(2):
+        store_job(conn, {
+            "title": f"Job {i}", "company": f"Co {i}", "location": "HK",
+            "url": f"http://x.com/nocap{i}", "scraped_at": "2024-06-01T00:00:00",
+        })
+    conn.commit()
+
+    call_count = [0]
+
+    def counting_llm(system, user, **kw):
+        call_count[0] += 1
+        return json.dumps([{"index": 0, "code": 40203020, "fit": "yes",
+                            "fit_confidence": 0.9, "confidence": 0.9}])
+
+    decisions = classify_and_persist(
+        conn=conn,
+        jobs=[{"id": job_id(f"http://x.com/nocap{i}")} for i in range(2)],
+        ai_config={"model": "m"},
+        prompt_version="v1",
+        model="m",
+        prompt_builder=lambda jobs, seed: "P",
+        llm_caller=counting_llm,
+        n_passes=3,
+        max_llm_calls=0,  # no cap
+    )
+
+    # Both jobs classified, 6 LLM calls total
+    assert decisions[0].outcome == "notify"
+    assert decisions[1].outcome == "notify"
+    assert call_count[0] == 6
+    conn.close()
