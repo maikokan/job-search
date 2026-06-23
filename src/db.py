@@ -172,11 +172,143 @@ def setup_database(db_path: str | Path) -> sqlite3.Connection:
     # Create index after column exists
     conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
 
+    # Apply v2 schema additions (verdicts, decisions, runs, user_note columns).
+    # Idempotent — safe to run on every setup.
+    apply_v2_migrations(conn)
+
     # Migrate rejections.db into jobs.db
     rej_path = Path(str(db_path).replace('jobs.db', 'rejections.db'))
     _migrate_rejections(conn, rej_path)
 
     return conn
+
+
+# Current schema version. Bump when adding a new migration.
+SCHEMA_VERSION = 2
+
+
+def apply_v2_migrations(conn: sqlite3.Connection) -> None:
+    """Apply v2 schema additions to an existing connection.
+
+    Tables added:
+      - verdicts: one row per (job, pass) — audit trail for every LLM call.
+      - decisions: aggregated outcome per (job, prompt_version).
+      - runs: pipeline run history (observability).
+      - schema_version: tracks the current schema version.
+
+    Columns added to jobs:
+      - user_note, user_note_at: manual feedback loop (replay command input).
+
+    All operations are idempotent (CREATE IF NOT EXISTS, ALTER TABLE wrapped
+    in suppress(OperationalError)). Safe to call on every setup.
+    """
+    import contextlib
+
+    # schema_version table — single-row tracker.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS schema_version (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+    ''')
+
+    # verdicts — one row per (job, pass). UNIQUE prevents duplicate pass rows
+    # when the same pass is replayed with the same prompt_version.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS verdicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            pass_number INTEGER NOT NULL,
+            fit TEXT,
+            fit_confidence REAL,
+            role_relevant INTEGER,
+            role_type TEXT,
+            seniority TEXT,
+            gics_code INTEGER,
+            gics_confidence REAL,
+            location_format_match INTEGER,
+            reasoning TEXT,
+            key_signals TEXT,
+            red_flags TEXT,
+            prompt_version TEXT NOT NULL,
+            model TEXT NOT NULL,
+            seed INTEGER,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (job_id) REFERENCES jobs(id),
+            UNIQUE (job_id, pass_number, prompt_version)
+        )
+    ''')
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_job_id ON verdicts(job_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_prompt_version "
+        "ON verdicts(prompt_version)"
+    )
+
+    # decisions — one row per (job, prompt_version) — what the pipeline acted on.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            prompt_version TEXT NOT NULL,
+            model TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            aggregated_fit TEXT,
+            aggregated_gics_code INTEGER,
+            aggregated_role_relevant INTEGER,
+            confidence REAL,
+            rejection_reason TEXT,
+            num_passes INTEGER,
+            escalated INTEGER,
+            aggregated_at TEXT NOT NULL,
+            FOREIGN KEY (job_id) REFERENCES jobs(id),
+            UNIQUE (job_id, prompt_version)
+        )
+    ''')
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decisions_outcome ON decisions(outcome)"
+    )
+
+    # runs — pipeline run history for observability.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            scrape_ms INTEGER,
+            classify_ms INTEGER,
+            enrich_ms INTEGER,
+            notify_ms INTEGER,
+            jobs_scraped INTEGER,
+            jobs_new INTEGER,
+            llm_calls_made INTEGER,
+            jobs_notified INTEGER,
+            jobs_rejected INTEGER,
+            jobs_uncertain INTEGER,
+            error TEXT,
+            config_snapshot TEXT
+        )
+    ''')
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC)"
+    )
+
+    # Add user_note columns to jobs — manual feedback loop.
+    for col, coldef in [
+        ('user_note', 'TEXT'),
+        ('user_note_at', 'TEXT'),
+    ]:
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute(f'ALTER TABLE jobs ADD COLUMN {col} {coldef}')
+
+    # Record this migration. INSERT OR IGNORE so re-running is a no-op.
+    import datetime as _dt
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (SCHEMA_VERSION, _dt.datetime.now().isoformat()),
+    )
+    conn.commit()
 
 
 def reject_and_remove(conn: sqlite3.Connection, job: dict, reason: str, detail: str = '') -> None:
