@@ -262,12 +262,20 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    """Start the FastAPI browse/replay daemon. WIP — full impl in W8."""
-    print(
-        f"serve: not yet implemented (planned for W8 — FastAPI daemon on "
-        f"{getattr(args, 'host', '127.0.0.1')}:{getattr(args, 'port', 8080)}). "
-        f"Use `jobsearch status` or `scripts/db_ui.py` to browse the DB for now."
-    )
+    """Start the FastAPI browse/replay daemon (W8).
+
+    Always-on background daemon at 127.0.0.1:8080 by default. Single-user,
+    no auth (per Q&A decision). Browse jobs, replay classifications, view
+    run history — all from a minimal web UI.
+    """
+    host = getattr(args, "host", "127.0.0.1")
+    port = getattr(args, "port", 8080)
+    # Lazy import so the serve dependency isn't required for the rest of the CLI.
+    from src.serve import run_server
+
+    print(f"Starting browse/replay daemon at http://{host}:{port}")
+    print("Press Ctrl+C to stop.")
+    run_server(host=host, port=port)
     return 0
 
 

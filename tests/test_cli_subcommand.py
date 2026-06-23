@@ -310,12 +310,23 @@ def test_replay_subcommand_stub(capsys, monkeypatch):
     assert "not yet implemented" in out.lower() or "wip" in out.lower() or "coming" in out.lower()
 
 
-def test_serve_subcommand_stub(capsys):
-    """`serve` prints a clear 'not yet implemented' message and returns 0."""
+def test_serve_subcommand_calls_run_server(monkeypatch, capsys):
+    """`serve` delegates to src.serve.run_server with the right host/port."""
     from src.cli import cmd_serve
 
-    args = argparse.Namespace(host="127.0.0.1", port=8080)
+    called = {"host": None, "port": None}
+
+    def fake_run_server(host, port):
+        called["host"] = host
+        called["port"] = port
+
+    # Patch at the import site in cli (lazy import inside cmd_serve).
+    monkeypatch.setattr("src.serve.run_server", fake_run_server)
+
+    args = argparse.Namespace(host="127.0.0.1", port=9999)
     rc = cmd_serve(args)
     assert rc == 0
+    assert called == {"host": "127.0.0.1", "port": 9999}
     out = capsys.readouterr().out
-    assert "not yet implemented" in out.lower() or "wip" in out.lower() or "coming" in out.lower()
+    assert "127.0.0.1:9999" in out
+    assert "Ctrl+C" in out

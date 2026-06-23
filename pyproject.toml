@@ -8,7 +8,9 @@ dependencies = [
     "python-jobspy",
     "pyyaml",
     "pydantic>=2.0",
-] 
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+]
 
 [project.scripts]
 job-search = "src.cli:main"
@@ -27,7 +29,8 @@ dev = [
     "pytest>=9.0.3",
     "sqlite-web",
     "hypothesis>=6.0",
-] 
+    "httpx>=0.27",
+]
 
 [tool.ruff]
 line-length = 100
