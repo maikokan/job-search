@@ -12,7 +12,7 @@ uv run job-search --no-ai
 
 ## Configuration
 
-Edit `config/config.yaml` to customize search terms, locations, GICS codes, etc.
+Edit `config.yaml` to customize search terms, locations, GICS codes, etc.
 
 ## Cron Setup
 

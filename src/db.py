@@ -4,7 +4,6 @@ import hashlib
 import logging
 import sqlite3
 from pathlib import Path
-from typing import Dict
 
 logger = logging.getLogger(__name__)
 
@@ -70,29 +69,104 @@ def setup_database(db_path: str | Path) -> sqlite3.Connection:
             description TEXT,
             summary TEXT,
             industry TEXT,
-            gics_code INTEGER,
-            gics_confidence REAL,
-            fit_score REAL,
+            gics_code INTEGER CHECK (gics_code IS NULL OR gics_code BETWEEN 0 AND 99999999),
+            gics_confidence REAL CHECK (gics_confidence IS NULL OR (gics_confidence >= 0.0 AND gics_confidence <= 1.0)),
+            fit_score REAL CHECK (fit_score IS NULL OR (fit_score >= 0.0 AND fit_score <= 10.0)),
             enriched_at TEXT,
-            notified INTEGER DEFAULT 0,
+            notified INTEGER DEFAULT 0 CHECK (notified IN (0, 1)),
             scraped_at TEXT,
-            status TEXT DEFAULT 'active',
+            status TEXT DEFAULT 'active' CHECK (status IN ('active', 'rejected')),
             rejection_reason TEXT,
             rejection_detail TEXT
         )
     ''')
     conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_scraped_at ON jobs(scraped_at DESC)")
 
+    # Backwards-compat CHECK enforcement for DBs created before constraints
+    # were added. CHECK constraints in CREATE TABLE only apply to fresh DBs
+    # (CREATE TABLE IF NOT EXISTS won't add CHECKs to an existing table).
+    # Triggers fire on INSERT/UPDATE and reject bad values, so we don't
+    # have to rebuild the existing table.
+    for trigger_sql in [
+        # gics_code: 8-digit GICS sub-industry code (0..99,999,999) or NULL.
+        # gics_code = 0 is the UNKNOWN_CODE sentinel defined in src/gics.py —
+        # it represents "the LLM could not classify this company". This is a
+        # hardcoded Python constant authorized in
+        # docs/superpowers/specs/2026-06-19-always-classify-gics-design.md.
+        '''
+        CREATE TRIGGER IF NOT EXISTS jobs_gics_code_chk_ins
+        BEFORE INSERT ON jobs
+        FOR EACH ROW
+        WHEN NEW.gics_code IS NOT NULL
+         AND (NEW.gics_code < 0 OR NEW.gics_code > 99999999)
+        BEGIN
+            SELECT RAISE(ABORT, 'gics_code out of range');
+        END
+        ''',
+        '''
+        CREATE TRIGGER IF NOT EXISTS jobs_gics_code_chk_upd
+        BEFORE UPDATE ON jobs
+        FOR EACH ROW
+        WHEN NEW.gics_code IS NOT NULL
+         AND (NEW.gics_code < 0 OR NEW.gics_code > 99999999)
+        BEGIN
+            SELECT RAISE(ABORT, 'gics_code out of range');
+        END
+        ''',
+        # gics_confidence: 0.0..1.0 or NULL
+        '''
+        CREATE TRIGGER IF NOT EXISTS jobs_gics_confidence_chk_ins
+        BEFORE INSERT ON jobs
+        FOR EACH ROW
+        WHEN NEW.gics_confidence IS NOT NULL
+         AND (NEW.gics_confidence < 0.0 OR NEW.gics_confidence > 1.0)
+        BEGIN
+            SELECT RAISE(ABORT, 'gics_confidence out of [0,1]');
+        END
+        ''',
+        '''
+        CREATE TRIGGER IF NOT EXISTS jobs_gics_confidence_chk_upd
+        BEFORE UPDATE ON jobs
+        FOR EACH ROW
+        WHEN NEW.gics_confidence IS NOT NULL
+         AND (NEW.gics_confidence < 0.0 OR NEW.gics_confidence > 1.0)
+        BEGIN
+            SELECT RAISE(ABORT, 'gics_confidence out of [0,1]');
+        END
+        ''',
+        # fit_score: 0.0..10.0 or NULL
+        '''
+        CREATE TRIGGER IF NOT EXISTS jobs_fit_score_chk_ins
+        BEFORE INSERT ON jobs
+        FOR EACH ROW
+        WHEN NEW.fit_score IS NOT NULL
+         AND (NEW.fit_score < 0.0 OR NEW.fit_score > 10.0)
+        BEGIN
+            SELECT RAISE(ABORT, 'fit_score out of [0,10]');
+        END
+        ''',
+        '''
+        CREATE TRIGGER IF NOT EXISTS jobs_fit_score_chk_upd
+        BEFORE UPDATE ON jobs
+        FOR EACH ROW
+        WHEN NEW.fit_score IS NOT NULL
+         AND (NEW.fit_score < 0.0 OR NEW.fit_score > 10.0)
+        BEGIN
+            SELECT RAISE(ABORT, 'fit_score out of [0,10]');
+        END
+        ''',
+    ]:
+        conn.execute(trigger_sql)
+
     # Migrate: add new columns if upgrading from old schema
+    import contextlib
     for col, coldef in [
         ('status', "TEXT DEFAULT 'active'"),
         ('rejection_reason', 'TEXT'),
         ('rejection_detail', 'TEXT'),
     ]:
-        try:
+        with contextlib.suppress(sqlite3.OperationalError):
             conn.execute(f'ALTER TABLE jobs ADD COLUMN {col} {coldef}')
-        except sqlite3.OperationalError:
-            pass  # Column already exists
     conn.commit()
 
     # Create index after column exists
@@ -105,7 +179,7 @@ def setup_database(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def reject_and_remove(conn: sqlite3.Connection, job: Dict, reason: str, detail: str = '') -> None:
+def reject_and_remove(conn: sqlite3.Connection, job: dict, reason: str, detail: str = '') -> None:
     """Mark job as rejected (status='rejected')."""
     jid = job_id(job.get('url', ''))
     conn.execute(
@@ -115,11 +189,11 @@ def reject_and_remove(conn: sqlite3.Connection, job: Dict, reason: str, detail: 
     conn.commit()
 
 
-def store_job(conn: sqlite3.Connection, job: Dict) -> bool:
+def store_job(conn: sqlite3.Connection, job: dict) -> bool:
     """Store a single job. Returns True if stored (new), False if duplicate."""
     jid = job_id(job.get('url', ''))
     try:
-        conn.execute('''
+        cursor = conn.execute('''
             INSERT OR IGNORE INTO jobs
             (id, title, company, location, url,
              job_type, is_remote, description, summary, industry, gics_code,
@@ -138,7 +212,11 @@ def store_job(conn: sqlite3.Connection, job: Dict) -> bool:
             None,      # rejection_detail
         ))
         conn.commit()
-        return conn.total_changes > 0
+        # cursor.rowcount reflects THIS statement's effect. conn.total_changes
+        # is a connection-wide aggregate and was the source of a regression
+        # where an UPDATE earlier in the run would make store_job return True
+        # for a duplicate INSERT.
+        return cursor.rowcount > 0
     except sqlite3.IntegrityError:
         return False
 

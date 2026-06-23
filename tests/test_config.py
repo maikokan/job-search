@@ -44,3 +44,50 @@ def test_empty_reject_words():
     """Empty reject_words is valid."""
     cfg = validate_config({"reject_words": []}, no_ai=True)
     assert cfg.reject_words == []
+
+
+# --- v2 env-based secrets ---------------------------------------------------
+
+def test_api_key_env_resolves_from_environ(monkeypatch):
+    """api_key_env: VAR should resolve from os.environ, not config.yaml."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-from-env")
+    cfg = validate_config(
+        {"ai": {"endpoint": "http://x", "api_key_env": "OPENAI_API_KEY"}},
+        no_ai=False,
+    )
+    assert cfg.ai_api_key == "sk-test-from-env"
+
+
+def test_api_key_env_missing_raises(monkeypatch):
+    """If api_key_env is set but env var is absent, raise a clear error."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        validate_config(
+            {"ai": {"endpoint": "http://x", "api_key_env": "OPENAI_API_KEY"}},
+            no_ai=False,
+        )
+
+
+def test_api_key_literal_still_supported_for_backcompat():
+    """Literal api_key in config still works (backward compat with tests)."""
+    cfg = validate_config(
+        {"ai": {"endpoint": "http://x", "api_key": "sk-literal"}},
+        no_ai=False,
+    )
+    assert cfg.ai_api_key == "sk-literal"
+
+
+def test_api_key_env_takes_precedence_over_literal(monkeypatch):
+    """When both api_key_env and api_key are set, env wins."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+    cfg = validate_config(
+        {
+            "ai": {
+                "endpoint": "http://x",
+                "api_key": "sk-should-be-ignored",
+                "api_key_env": "OPENAI_API_KEY",
+            }
+        },
+        no_ai=False,
+    )
+    assert cfg.ai_api_key == "sk-from-env"

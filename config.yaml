@@ -1,19 +1,39 @@
 ai:
-  model: "free-stack"
-  api_key: "sk-8d9eb16dc29826c9-5adf39-e308ea7f"
+  model: "openai/gpt-4.1-nano"
+  # API key is read from the OPENAI_API_KEY environment variable.
+  # Set it in .env (gitignored) or your shell. See .env.example for the template.
+  api_key_env: OPENAI_API_KEY
   endpoint: "http://localhost:20128/v1/chat/completions"
   classify_batch_size: 5
   enrich_batch_size: 5
 
+classification:
+  # Cap on description length sent to LLM (chars). 0 = no cap (send full).
+  # 1500 chars is enough context for GICS classification (company identity
+  # is usually in the first 1-2k chars of a JD) while keeping prompts short
+  # enough to fit batches of 5 within token limits and leave room for the
+  # response.
+  description_max_chars: 1500
+  # Confidence threshold below which a numeric LLM response is treated as UNKNOWN
+  # and stored as UNKNOWN_CODE (0).
+  confidence_threshold: 0.4
+  # If true, run a secondary classification pass on jobs that pass 1 returned
+  # as UNKNOWN_CODE. Off by default — the LLM tends to produce confidently
+  # wrong codes for genuinely unknown firms, and those wrong codes can fall
+  # inside desired_gics and slip through. Enable if recovering borderline
+  # cases is more important than avoiding false positives.
+  reclassify_unknowns: false
+
 search:
   terms:
     - intern
-    - graduate
+    - internship
     - analyst
-    - credit
+    - summer
+    - off-cycle
   locations:
     - Hong Kong
-  hours_old: 24
+  hours_old: 48
   results_per_term: 100
   is_remote: false
 

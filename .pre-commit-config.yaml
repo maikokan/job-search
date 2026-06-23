@@ -5,11 +5,11 @@ repos:
         name: ruff check
         entry: uv run ruff check src/
         language: system
-        pass_filenot: true
+        pass_filenames: false
         types: [python]
       - id: mypy-check
         name: mypy check
         entry: uv run mypy src/
         language: system
-        pass_filenot: true
-        types: [python]
+        pass_filenames: false
+        types: [python] 

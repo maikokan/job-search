@@ -47,8 +47,10 @@ def main():
     parser.add_argument('--hours-old', '-t', type=int, help='Max age in hours')
     parser.add_argument('--limit', '-n', type=int, help='Results per term')
     parser.add_argument('--no-ai', action='store_true', help='Skip AI (scrape + store only)')
-    parser.add_argument('--quiet', action='store_true', help='No output')
     parser.add_argument('--dry-run', action='store_true', help='Dry run (no DB writes, no notifications)')
+    parser.add_argument('--backfill', action='store_true',
+                        help='Re-classify active jobs that have gics_code=NULL or 0 '
+                             'at the start of the run. Off by default.')
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -64,7 +66,10 @@ def main():
         logger.error(f"Config error: {e}")
         sys.exit(1)
 
-    pipeline = Pipeline(config, validated, no_ai=args.no_ai, dry_run=args.dry_run)
+    pipeline = Pipeline(
+        config, validated,
+        no_ai=args.no_ai, dry_run=args.dry_run, backfill=args.backfill,
+    )
     pipeline.run()
 
 
