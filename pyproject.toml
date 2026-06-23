@@ -7,7 +7,8 @@ requires-python = ">=3.10"
 dependencies = [
     "python-jobspy",
     "pyyaml",
-]
+    "pydantic>=2.0",
+] 
 
 [project.scripts]
 job-search = "src.cli:main"
