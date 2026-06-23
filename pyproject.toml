@@ -26,7 +26,8 @@ dev = [
     "mypy",
     "pytest>=9.0.3",
     "sqlite-web",
-]
+    "hypothesis>=6.0",
+] 
 
 [tool.ruff]
 line-length = 100
