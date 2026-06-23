@@ -4,18 +4,81 @@ Job scraping with GICS classification, AI enrichment, and Telegram notifications
 
 ## Usage
 
+### Quick start
+
 ```bash
-uv run job-search --help
-uv run job-search --hours-old 48
-uv run job-search --no-ai
+# Run the full pipeline (scrape → classify → enrich → notify)
+uv run job-search run
+
+# Run with options
+uv run job-search run --hours-old 48 --no-ai
+uv run job-search run --max-llm-calls 100
 ```
+
+### All subcommands
+
+```bash
+job-search run [options]      # Full pipeline (default)
+job-search status [--format json|table]  # Last run summary + totals
+job-search serve [--host 127.0.0.1 --port 8080]  # Web UI daemon
+job-search migrate schema     # Apply DB schema migrations
+job-search migrate config     # Migrate config.yaml secrets to .env
+```
+
+### Options for `run`
+
+| Flag | Description |
+|------|-------------|
+| `--config PATH` | Custom config file path |
+| `--hours-old N` | Max job age in hours |
+| `--limit N` | Results per search term |
+| `--no-ai` | Skip AI classification (scrape + store only) |
+| `--dry-run` | Run without writing to DB |
+| `--backfill` | Re-classify active jobs with NULL gics_code |
+| `--max-llm-calls N` | Cap total LLM calls per run (0 = no cap) |
 
 ## Configuration
 
 Edit `config.yaml` to customize search terms, locations, GICS codes, etc.
 
+Edit `profile.yaml` to describe your target roles, locations, and interests — this is the single knob for pivoting the LLM's judgment without code changes.
+
+API keys and Telegram secrets live in `.env` (gitignored). See `.env.example` for the template. Run `job-search migrate config` to split existing secrets from `config.yaml` into `.env`.
+
+## Web UI
+
+```bash
+# Start the browse/replay daemon
+uv run job-search serve
+
+# Open http://127.0.0.1:8080 in your browser
+```
+
+Browse active jobs, view verdict details, and trigger re-classification from the web interface.
+
 ## Cron Setup
 
 ```bash
-0 */4 * * * cd /opt/job-search && uv run job-search >> /var/log/job-search.log 2>&1
+0 */4 * * * cd /opt/job-search && uv run job-search run >> /var/log/job-search.log 2>&1
+```
+
+## Architecture
+
+- **scrape.py** — LinkedIn scraping via python-jobspy
+- **classification_models.py** — Pydantic Verdict/Decision models + vote aggregator
+- **multi_pass.py** — Multi-pass LLM caller (N sequential calls with different seeds)
+- **orchestrate.py** — Orchestrator: classify → aggregate → persist → update jobs
+- **db.py** — SQLite storage (jobs, verdicts, decisions, runs)
+- **observability.py** — RunTracker (per-run metrics + consecutive-failure alerting)
+- **serve.py** — FastAPI browse/replay daemon
+- **profile.py** — Profile.yaml loader + soft validation
+- **pipeline.py** — WIP pipeline (legacy, to be refactored)
+
+## Testing
+
+```bash
+uv run pytest                    # All 224 tests
+uv run pytest tests/test_golden.py  # Golden fixtures only
+uv run ruff check src/           # Lint
+uv run mypy src/                 # Type check
 ```
