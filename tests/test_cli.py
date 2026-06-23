@@ -36,8 +36,9 @@ def test_load_config_from_project_root(tmp_path, monkeypatch):
 
 def test_backfill_flag_passed_to_pipeline(monkeypatch, tmp_path):
     """--backfill flag sets Pipeline.backfill=True."""
-    from src.cli import main
     import sys
+
+    from src.cli import main
 
     captured = {}
 
@@ -65,8 +66,9 @@ def test_backfill_flag_passed_to_pipeline(monkeypatch, tmp_path):
 
 def test_backfill_flag_default_off(monkeypatch, tmp_path):
     """Without --backfill, Pipeline.backfill defaults to False."""
-    from src.cli import main
     import sys
+
+    from src.cli import main
 
     captured = {}
 

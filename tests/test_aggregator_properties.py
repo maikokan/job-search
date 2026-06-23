@@ -10,13 +10,11 @@ approach: instead of asserting specific outputs for specific inputs, we
 assert that key invariants hold across thousands of randomly-generated
 inputs.
 """
-from typing import Optional
 
-from hypothesis import HealthCheck, given, settings, strategies as st
-from pydantic import ValidationError
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from src.classification_models import Decision, Verdict, aggregate_verdicts
-
 
 # --- Strategies ------------------------------------------------------------
 

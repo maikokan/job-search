@@ -8,10 +8,8 @@ can drive follow-up actions (notify, reject, surface uncertain).
 """
 import json
 
-from src.classification_models import Decision, Verdict
 from src.db import (
     job_id,
-    save_verdict,
     setup_database,
     store_job,
 )

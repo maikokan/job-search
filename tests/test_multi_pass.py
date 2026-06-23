@@ -7,9 +7,7 @@ seeds, parses each response into a Verdict, and returns the list of verdicts.
 DB persistence is the orchestrator's job (W3).
 """
 import json
-from typing import Callable
 
-from src.classification_models import Verdict
 from src.multi_pass import build_verdict_from_response, classify_multi_pass
 
 

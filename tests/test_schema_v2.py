@@ -2,9 +2,7 @@
 
 Per docs/superpowers/specs/2026-06-23-jobsearch-v2-design.md#4
 """
-import os
 import sqlite3
-import tempfile
 
 from src.db import setup_database
 

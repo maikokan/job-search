@@ -8,7 +8,6 @@ from pydantic import ValidationError
 from src.classification_models import Decision, Verdict, aggregate_verdicts
 from src.gics import UNKNOWN_CODE
 
-
 # --- Verdict model ---------------------------------------------------------
 
 

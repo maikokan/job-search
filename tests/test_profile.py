@@ -17,10 +17,7 @@ A profile is considered "complete" (no warnings) only if all three
 dimensions are present. The `validate_profile()` function returns a
 `ProfileValidation` with per-dimension status.
 """
-from pathlib import Path
 from textwrap import dedent
-
-import pytest
 
 from src.profile import (
     ProfileValidation,
@@ -28,7 +25,6 @@ from src.profile import (
     profile_to_prompt_text,
     validate_profile,
 )
-
 
 # --- load_profile ---------------------------------------------------------
 

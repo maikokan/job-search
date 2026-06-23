@@ -1,12 +1,30 @@
-"""Job Search CLI entry point."""
+"""Job Search CLI entry point.
+
+Per docs/superpowers/specs/2026-06-23-jobsearch-v2-design.md#8
+
+Subcommand CLI:
+  jobsearch run [--hours-old N] [--no-ai] [--max-llm-calls N] [--backfill]
+  jobsearch replay [--job-id ID | --where EXPR | --all]
+  jobsearch status [--format json|table]
+  jobsearch migrate {schema|config} [--dry-run]
+  jobsearch serve [--port 8080] [--host 127.0.0.1]
+
+Flat flags (no subcommand) still work as `run` for back-compat with
+existing cron scripts and tests.
+"""
+from __future__ import annotations
+
 import argparse
+import json
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
 
 from src.config import validate_config
+from src.db import apply_v2_migrations, setup_database
 from src.pipeline import Pipeline
 
 logger = logging.getLogger(__name__)
@@ -18,7 +36,7 @@ def load_config(config_path: str | None = None) -> dict:
         path = Path(config_path)
     else:
         app_dir = Path(__file__).parent.parent
-        path = app_dir / 'config.yaml'
+        path = app_dir / "config.yaml"
 
     if path.exists():
         with open(path) as f:
@@ -26,53 +44,408 @@ def load_config(config_path: str | None = None) -> dict:
 
     # Default config
     return {
-        'search': {'terms': ['intern'], 'locations': ['Hong Kong'], 'hours_old': 24, 'results_per_term': 50},
-        'scrapers': {'sites': ['linkedin'], 'linkedin_fetch_description': True, 'max_workers': 8},
-        'database': {'path': 'data/jobs.db', 'retention_days': 365},
-        'desired_gics': [],
-        'reject_words': [],
-        'ai': {
-            'model': 'free-stack',
-            'api_key': '',
-            'endpoint': 'http://localhost:20128/v1/chat/completions',
-            'classify_batch_size': 5,
-            'enrich_batch_size': 5,
+        "search": {"terms": ["intern"], "locations": ["Hong Kong"], "hours_old": 24, "results_per_term": 50},
+        "scrapers": {"sites": ["linkedin"], "linkedin_fetch_description": True, "max_workers": 8},
+        "database": {"path": "data/jobs.db", "retention_days": 365},
+        "desired_gics": [],
+        "reject_words": [],
+        "ai": {
+            "model": "free-stack",
+            "api_key": "",
+            "endpoint": "http://localhost:20128/v1/chat/completions",
+            "classify_batch_size": 5,
+            "enrich_batch_size": 5,
         },
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Job Search — GICS Classification + Enrichment')
-    parser.add_argument('--config', '-c', help='Config file path')
-    parser.add_argument('--hours-old', '-t', type=int, help='Max age in hours')
-    parser.add_argument('--limit', '-n', type=int, help='Results per term')
-    parser.add_argument('--no-ai', action='store_true', help='Skip AI (scrape + store only)')
-    parser.add_argument('--dry-run', action='store_true', help='Dry run (no DB writes, no notifications)')
-    parser.add_argument('--backfill', action='store_true',
-                        help='Re-classify active jobs that have gics_code=NULL or 0 '
-                             'at the start of the run. Off by default.')
-    args = parser.parse_args()
+# --- subcommand handlers ---------------------------------------------------
 
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Run the full job-search pipeline.
+
+    Preserves the v0.1 flat-flag behavior: `jobsearch --backfill` (no
+    subcommand) and `jobsearch run --backfill` both end up here.
+    """
     config = load_config(args.config)
 
-    if args.hours_old:
-        config.setdefault('search', {})['hours_old'] = args.hours_old
-    if args.limit:
-        config.setdefault('search', {})['results_per_term'] = args.limit
+    if getattr(args, "hours_old", None):
+        config.setdefault("search", {})["hours_old"] = args.hours_old
+    if getattr(args, "limit", None):
+        config.setdefault("search", {})["results_per_term"] = args.limit
 
     try:
-        validated = validate_config(config, args.no_ai)
+        validated = validate_config(config, getattr(args, "no_ai", False))
     except ValueError as e:
         logger.error(f"Config error: {e}")
-        sys.exit(1)
+        return 1
 
     pipeline = Pipeline(
-        config, validated,
-        no_ai=args.no_ai, dry_run=args.dry_run, backfill=args.backfill,
+        config,
+        validated,
+        no_ai=getattr(args, "no_ai", False),
+        dry_run=getattr(args, "dry_run", False),
+        backfill=getattr(args, "backfill", False),
     )
     pipeline.run()
+    return 0
 
 
-if __name__ == '__main__':
-    main()
+def cmd_status(args: argparse.Namespace) -> int:
+    """Print the last run summary + job counts.
 
+    Reads from the `runs` table (W1) and the `jobs` table. Supports
+    `--format json` for machine-readable output (scripting) and
+    `--format table` for human-readable terminal output.
+    """
+    db_path = getattr(args, "db_path", None) or _default_db_path()
+    if not Path(db_path).exists():
+        print(f"Database not found at {db_path}. Run `jobsearch run` first.")
+        return 0
+
+    conn = setup_database(str(db_path))
+    try:
+        last_run = conn.execute(
+            "SELECT id, started_at, finished_at, jobs_scraped, jobs_new, "
+            "       llm_calls_made, jobs_notified, jobs_rejected, "
+            "       jobs_uncertain, error "
+            "FROM runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+        active_count = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status = 'active'"
+        ).fetchone()[0]
+        rejected_count = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status = 'rejected'"
+        ).fetchone()[0]
+        total_count = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        verdicts_count = conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
+        decisions_count = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+    finally:
+        conn.close()
+
+    last_run_dict = None
+    if last_run:
+        last_run_dict = {
+            "id": last_run[0],
+            "started_at": last_run[1],
+            "finished_at": last_run[2],
+            "jobs_scraped": last_run[3],
+            "jobs_new": last_run[4],
+            "llm_calls_made": last_run[5],
+            "jobs_notified": last_run[6],
+            "jobs_rejected": last_run[7],
+            "jobs_uncertain": last_run[8],
+            "error": last_run[9],
+        }
+
+    summary = {
+        "last_run": last_run_dict,
+        "totals": {
+            "jobs": total_count,
+            "active": active_count,
+            "rejected": rejected_count,
+            "verdicts": verdicts_count,
+            "decisions": decisions_count,
+        },
+        "schema_version": _read_schema_version(db_path),
+    }
+
+    fmt = getattr(args, "format", "table")
+    if fmt == "json":
+        print(json.dumps(summary, indent=2, default=str))
+    else:
+        _print_status_table(summary)
+    return 0
+
+
+def _print_status_table(summary: dict) -> None:
+    """Render the status summary as a fixed-width table."""
+    print("=" * 60)
+    print("Job Search — Status")
+    print("=" * 60)
+    last = summary["last_run"]
+    if last:
+        print(f"Last run:        {last['id']}  ({last['started_at']} -> {last['finished_at']})")
+        print(f"  scraped:       {last['jobs_scraped']}")
+        print(f"  new:           {last['jobs_new']}")
+        print(f"  llm calls:     {last['llm_calls_made']}")
+        print(f"  notified:      {last['jobs_notified']}")
+        print(f"  rejected:      {last['jobs_rejected']}")
+        print(f"  uncertain:     {last['jobs_uncertain']}")
+        if last["error"]:
+            print(f"  ERROR:         {last['error']}")
+    else:
+        print("Last run:        (none yet)")
+
+    print()
+    t = summary["totals"]
+    print("Database totals:")
+    print(f"  jobs:          {t['jobs']}  (active={t['active']}, rejected={t['rejected']})")
+    print(f"  verdicts:      {t['verdicts']}")
+    print(f"  decisions:     {t['decisions']}")
+    print(f"  schema version: {summary['schema_version']}")
+    print("=" * 60)
+
+
+def _read_schema_version(db_path: str) -> int | None:
+    """Read the current schema_version from the DB. Returns None if missing."""
+    try:
+        conn = sqlite3_connect_for_read(db_path)
+        row = conn.execute(
+            "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def _default_db_path() -> str:
+    """Resolve the default DB path from config.yaml without raising."""
+    try:
+        config = load_config()
+        return str(Path(__file__).parent.parent / config.get("database", {}).get("path", "data/jobs.db"))
+    except Exception:
+        return str(Path(__file__).parent.parent / "data" / "jobs.db")
+
+
+# Lazy import of sqlite3 so the rest of cli.py doesn't pay for it on the
+# fast path (subcommand dispatch).
+import sqlite3 as _sqlite3  # noqa: E402
+
+
+def sqlite3_connect_for_read(db_path: str):
+    """Open a read-only sqlite3 connection."""
+    return _sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+
+
+def cmd_migrate_schema(conn, args: argparse.Namespace) -> int:
+    """Apply v2 schema migrations (idempotent)."""
+    apply_v2_migrations(conn)
+    conn.commit()
+    print("Schema migrations applied (idempotent — safe to re-run).")
+    return 0
+
+
+def _run_migrate_config_script() -> int:
+    """Invoke the scripts/migrate_config.py migration entrypoint."""
+    import importlib.util
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    script = _Path(__file__).parent.parent / "scripts" / "migrate_config.py"
+    spec = importlib.util.spec_from_file_location("migrate_config", script)
+    if spec is None or spec.loader is None:
+        print(f"migrate_config script not found at {script}")
+        return 1
+    module = importlib.util.module_from_spec(spec)
+    _sys.modules["migrate_config"] = module
+    spec.loader.exec_module(module)
+    # Run the script's main() (it reads sys.argv itself).
+    return module.main() or 0
+
+
+def cmd_migrate_config(args: argparse.Namespace) -> int:
+    """Run the config-migration script (split secrets to .env, create profile.yaml)."""
+    return _run_migrate_config_script()
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    """Re-classify a job or set of jobs. WIP — full impl in a later wave."""
+    print(
+        "replay: not yet implemented (planned for a later wave). "
+        "For now, use `jobsearch run --backfill` to re-classify existing rows."
+    )
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Start the FastAPI browse/replay daemon. WIP — full impl in W8."""
+    print(
+        f"serve: not yet implemented (planned for W8 — FastAPI daemon on "
+        f"{getattr(args, 'host', '127.0.0.1')}:{getattr(args, 'port', 8080)}). "
+        f"Use `jobsearch status` or `scripts/db_ui.py` to browse the DB for now."
+    )
+    return 0
+
+
+# --- dispatcher + parser --------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level argument parser with subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="jobsearch",
+        description="Job Search — GICS Classification + Enrichment",
+    )
+
+    # Global options (apply to all subcommands; flat-flag back-compat uses these).
+    parser.add_argument("--config", "-c", help="Config file path")
+
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    # --- run (also reachable via flat flags for back-compat) ---
+    run_p = subparsers.add_parser("run", help="Run the full pipeline")
+    run_p.add_argument("--config", "-c", help="Config file path")
+    run_p.add_argument("--hours-old", "-t", type=int, help="Max age in hours")
+    run_p.add_argument("--limit", "-n", type=int, help="Results per term")
+    run_p.add_argument("--no-ai", action="store_true", help="Skip AI (scrape + store only)")
+    run_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Dry run (no DB writes, no notifications)",
+    )
+    run_p.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Re-classify active jobs that have gics_code=NULL or 0",
+    )
+    run_p.add_argument(
+        "--max-llm-calls",
+        type=int,
+        default=0,
+        help="Cap on total LLM calls in this run (0 = no cap)",
+    )
+
+    # --- replay (stub for W6, full impl later) ---
+    replay_p = subparsers.add_parser(
+        "replay", help="Re-classify a job or set of jobs (WIP)"
+    )
+    replay_p.add_argument("--job-id", help="Re-classify a single job by id")
+    replay_p.add_argument("--where", help="SQL WHERE clause to select jobs")
+    replay_p.add_argument(
+        "--all", action="store_true", dest="all_", help="Replay every job"
+    )
+
+    # --- status ---
+    status_p = subparsers.add_parser("status", help="Show last run + totals")
+    status_p.add_argument(
+        "--format",
+        choices=["json", "table"],
+        default="table",
+        help="Output format (default: table)",
+    )
+    status_p.add_argument(
+        "--db-path",
+        help="Override DB path (default: from config.yaml or data/jobs.db)",
+    )
+
+    # --- migrate (with nested subcommands schema | config) ---
+    migrate_p = subparsers.add_parser("migrate", help="Run migrations")
+    migrate_sub = migrate_p.add_subparsers(dest="migrate_command", metavar="WHAT")
+    migrate_sub.add_parser("schema", help="Apply DB schema migrations (idempotent)")
+    migrate_config_p = migrate_sub.add_parser(
+        "config", help="Migrate config.yaml secrets to .env, create profile.yaml"
+    )
+    migrate_config_p.add_argument(
+        "--dry-run", action="store_true", help="Show what would change without writing"
+    )
+
+    # --- serve (stub for W8) ---
+    serve_p = subparsers.add_parser(
+        "serve", help="Start FastAPI browse/replay daemon (WIP)"
+    )
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind host")
+    serve_p.add_argument("--port", type=int, default=8080, help="Bind port")
+
+    return parser
+
+
+
+def _dispatch_migrate(args: argparse.Namespace) -> int:
+    """Inner dispatcher for `migrate {schema|config}`."""
+    sub = getattr(args, "migrate_command", None)
+    if sub == "schema":
+        db_path = _default_db_path()
+        conn = _sqlite3.connect(db_path)
+        try:
+            return cmd_migrate_schema(conn, args)
+        finally:
+            conn.close()
+    if sub == "config":
+        return cmd_migrate_config(args)
+    print("migrate: must specify 'schema' or 'config' (try `jobsearch migrate --help`)")
+    return 2
+
+# Registry of subcommand handlers. Keys match args.command.
+_HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "run": cmd_run,
+    "replay": cmd_replay,
+    "status": cmd_status,
+    "migrate": _dispatch_migrate,
+    "serve": cmd_serve,
+}
+
+
+def dispatch(
+    args: argparse.Namespace,
+    handlers: dict[str, Callable[[argparse.Namespace], int]] | None = None,
+    fallback: Callable[[argparse.Namespace], int] | None = None,
+) -> int:
+    """Route parsed args to the right handler.
+
+    Used by tests to inject mock handlers. In production, main() calls this
+    with the module-level _HANDLERS dict.
+
+    Returns the handler's return code. If args.command is unknown and no
+    fallback is provided, returns 2 (usage error).
+    """
+    if handlers is None:
+        handlers = _HANDLERS
+    handler = handlers.get(args.command)
+    if handler is None:
+        if fallback is not None:
+            return fallback(args)
+        print(f"Unknown command: {getattr(args, 'command', None)!r}")
+        return 2
+    return handler(args)
+
+
+def _is_subcommand(token: str) -> bool:
+    """Return True if `token` is a known subcommand name (for back-compat routing)."""
+    return token in {"run", "replay", "status", "migrate", "serve"}
+
+
+def _parse_with_back_compat(argv: list[str]) -> argparse.Namespace:
+    """Parse argv, routing flat flags to `run` when no subcommand is present.
+
+    Existing cron scripts use `jobsearch --backfill --config X` (no subcommand).
+    We detect this case by looking for a subcommand token before any flag
+    that would be consumed by `run`.
+
+    Note: argparse subparsers consume argv[0] as a subcommand choice (not as
+    a program name), so we must strip it before parsing or injecting. The
+    parser's `prog` is used for usage messages regardless.
+    """
+    parser = build_parser()
+    args_only = argv[1:]  # strip program name
+
+    if not args_only:
+        return parser.parse_args(argv)
+
+    # If the first non-flag token is a known subcommand, parse normally.
+    for token in args_only:
+        if token.startswith("-"):
+            continue
+        if _is_subcommand(token):
+            # Subcommand detected — parse with argv[0] stripped so the
+            # subparsers don't try to match the program name.
+            return parser.parse_args(args_only)
+
+    # Otherwise, inject "run" so flat flags route through the run subparser.
+    # Strip argv[0] first (subparsers consume it as a subcommand choice).
+    return parser.parse_args(["run", *args_only])
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Top-level CLI entry point. Returns a process exit code."""
+    if argv is None:
+        argv = sys.argv
+    args = _parse_with_back_compat(argv)
+    return dispatch(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
