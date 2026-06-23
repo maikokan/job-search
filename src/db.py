@@ -56,6 +56,11 @@ def setup_database(db_path: str | Path) -> sqlite3.Connection:
 
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA journal_mode=WAL")
+    # Enable foreign-key enforcement (SQLite default is OFF). This makes the
+    # FK constraints on verdicts/decisions actually reject orphan inserts.
+    # Per v0.1 spec "SQLite + Postgres portability": FK enforcement should
+    # be the default behavior.
+    conn.execute("PRAGMA foreign_keys = ON")
 
     conn.execute('''
         CREATE TABLE IF NOT EXISTS jobs (
@@ -366,3 +371,121 @@ def is_duplicate(conn: sqlite3.Connection, url: str) -> bool:
     cur = conn.cursor()
     cur.execute('SELECT id FROM jobs WHERE id = ?', (jid,))
     return cur.fetchone() is not None
+
+
+# --- v2 persistence helpers (verdicts, decisions) ---------------------------
+# Per docs/superpowers/specs/2026-06-23-jobsearch-v2-design.md#4.2
+
+
+def decision_id(job_id_str: str, prompt_version: str) -> str:
+    """Deterministic id for a (job, prompt_version) decision — sha256[:16].
+
+    Mirrors job_id() so decision IDs are uniform length and deterministic.
+    Not used as a primary key (decisions has its own autoincrement id), but
+    available for callers that want a stable hash.
+    """
+    h = hashlib.sha256(f"{job_id_str}|{prompt_version}".encode()).hexdigest()
+    return h[:16]
+
+
+def save_verdict(conn: sqlite3.Connection, job_id_str: str, verdict) -> None:
+    """Persist a single Verdict to the verdicts table.
+
+    INSERT OR IGNORE on UNIQUE (job_id, pass_number, prompt_version) makes
+    this idempotent: replaying the same pass is a no-op rather than a
+    duplicate-key error.
+
+    Lists (key_signals, red_flags) are stored as JSON text. Booleans are
+    stored as 0/1 integers to match SQLite convention. None fields are
+    stored as NULL.
+
+    Args:
+        conn: sqlite3 connection with the v2 schema applied.
+        job_id_str: parent job row id (must exist; FK enforced).
+        verdict: a Verdict Pydantic model from src.classification_models.
+
+    Raises:
+        sqlite3.IntegrityError: if job_id_str has no parent jobs row.
+    """
+    import json as _json
+
+    conn.execute(
+        '''
+        INSERT OR IGNORE INTO verdicts
+            (job_id, pass_number, fit, fit_confidence, role_relevant,
+             role_type, seniority, gics_code, gics_confidence,
+             location_format_match, reasoning, key_signals, red_flags,
+             prompt_version, model, seed, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''',
+        (
+            job_id_str,
+            verdict.pass_number,
+            verdict.fit,
+            verdict.fit_confidence,
+            None if verdict.role_relevant is None else int(verdict.role_relevant),
+            verdict.role_type,
+            verdict.seniority,
+            verdict.gics_code,
+            verdict.gics_confidence,
+            None if verdict.location_format_match is None
+            else int(verdict.location_format_match),
+            verdict.reasoning,
+            _json.dumps(list(verdict.key_signals)) if verdict.key_signals else None,
+            _json.dumps(list(verdict.red_flags)) if verdict.red_flags else None,
+            verdict.prompt_version,
+            verdict.model,
+            verdict.seed,
+            datetime.datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
+
+
+def save_decision(
+    conn: sqlite3.Connection,
+    job_id_str: str,
+    decision,
+    prompt_version: str,
+    model: str,
+) -> None:
+    """Persist a Decision to the decisions table.
+
+    INSERT OR IGNORE on UNIQUE (job_id, prompt_version) makes this idempotent:
+    re-classifying the same job with the same prompt is a no-op.
+
+    Args:
+        conn: sqlite3 connection with the v2 schema applied.
+        job_id_str: parent job row id (must exist).
+        decision: a Decision Pydantic model from src.classification_models.
+        prompt_version: user-named prompt version (e.g. 'v1').
+        model: model identifier (e.g. 'openai/gpt-4.1-nano').
+
+    Raises:
+        sqlite3.IntegrityError: if job_id_str has no parent jobs row.
+    """
+    conn.execute(
+        '''
+        INSERT OR IGNORE INTO decisions
+            (job_id, prompt_version, model, outcome, aggregated_fit,
+             aggregated_gics_code, aggregated_role_relevant, confidence,
+             rejection_reason, num_passes, escalated, aggregated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''',
+        (
+            job_id_str,
+            prompt_version,
+            model,
+            decision.outcome,
+            decision.aggregated_fit,
+            decision.aggregated_gics_code,
+            None if decision.aggregated_role_relevant is None
+            else int(decision.aggregated_role_relevant),
+            decision.confidence,
+            decision.rejection_reason,
+            decision.num_passes,
+            int(decision.escalated),
+            datetime.datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
