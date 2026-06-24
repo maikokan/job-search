@@ -7,7 +7,7 @@ Subcommand CLI:
   jobsearch replay [--job-id ID | --where EXPR | --all]
   jobsearch status [--format json|table]
   jobsearch migrate {schema|config} [--dry-run]
-  jobsearch serve [--port 8080] [--host 127.0.0.1]
+  jobsearch serve [--port 8185] [--host 127.0.0.1]
 
 Flat flags (no subcommand) still work as `run` for back-compat with
 existing cron scripts and tests.
@@ -264,12 +264,12 @@ def cmd_replay(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     """Start the FastAPI browse/replay daemon (W8).
 
-    Always-on background daemon at 127.0.0.1:8080 by default. Single-user,
+    Always-on background daemon at 127.0.0.1:8185 by default. Single-user,
     no auth (per Q&A decision). Browse jobs, replay classifications, view
     run history — all from a minimal web UI.
     """
     host = getattr(args, "host", "127.0.0.1")
-    port = getattr(args, "port", 8080)
+    port = getattr(args, "port", 8185)
     # Lazy import so the serve dependency isn't required for the rest of the CLI.
     from src.serve import run_server
 
@@ -356,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
         "serve", help="Start FastAPI browse/replay daemon (WIP)"
     )
     serve_p.add_argument("--host", default="127.0.0.1", help="Bind host")
-    serve_p.add_argument("--port", type=int, default=8080, help="Bind port")
+    serve_p.add_argument("--port", type=int, default=8185, help="Bind port")
 
     return parser
 

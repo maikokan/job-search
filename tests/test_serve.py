@@ -13,7 +13,6 @@ Endpoints:
 
 All endpoints are localhost-only (no auth) per Q&A decision.
 """
-import json
 
 from fastapi.testclient import TestClient
 
@@ -278,6 +277,7 @@ def test_run_server_accepts_host_and_port_kwargs():
     # We don't actually start the server here (would block), just verify the
     # function exists and is callable with the expected signature.
     import inspect
+
     import src.serve as serve_mod
     sig = inspect.signature(serve_mod.run_server)
     params = list(sig.parameters.keys())
