@@ -28,6 +28,7 @@ import sqlite3
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -253,6 +254,98 @@ def _save_profile_yaml(content: str) -> str | None:
         return None
     except OSError as e:
         return str(e)
+
+
+# --- Structured config helpers (for the quick-settings form) --------------
+
+
+def _load_config_dict() -> dict[str, Any]:
+    """Load config.yaml as a dict. Returns {} if missing or malformed."""
+    import yaml
+
+    p = _PROJECT_ROOT / "config.yaml"
+    if not p.exists():
+        return {}
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, OSError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _dump_config_dict(cfg: dict[str, Any]) -> str:
+    """Serialize a config dict to YAML with key order preserved.
+
+    Note: this re-emits the file from scratch — any comments in the
+    original config.yaml will be lost. Documented in the form's caution text.
+    """
+    import yaml
+
+    return yaml.safe_dump(
+        cfg,
+        default_flow_style=False,
+        sort_keys=False,
+        allow_unicode=True,
+        width=100,
+    )
+
+
+def _format_list_field(items: list[Any] | None) -> str:
+    """Join a list of items with newlines for a textarea."""
+    if not items:
+        return ""
+    return "\n".join(str(x) for x in items)
+
+
+def _parse_list_field(text: str) -> list[str]:
+    """Split textarea text on newlines, strip, drop empties."""
+    if not text:
+        return []
+    out: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _update_config_value(path: str, value: Any) -> str | None:
+    """Update a single dotted-path value in config.yaml.
+
+    `path` is a dot-separated key path (e.g. "ai.model", "search.terms").
+    Intermediate dicts are auto-created. Writes back atomically (tmp + rename).
+    Returns error string or None on success.
+    """
+    import yaml
+
+    cfg = _load_config_dict()
+    parts = path.split(".")
+    cur: Any = cfg
+    for key in parts[:-1]:
+        if not isinstance(cur, dict):
+            cur = {}
+        if key not in cur or not isinstance(cur[key], dict):
+            cur[key] = {}
+        cur = cur[key]
+    if not isinstance(cur, dict):
+        return f"Path {path!r} collides with non-dict at {parts[-2]!r}"
+    cur[parts[-1]] = value
+
+    try:
+        dumped = _dump_config_dict(cfg)
+    except yaml.YAMLError as e:
+        return f"Failed to serialize config: {e}"
+
+    target = _PROJECT_ROOT / "config.yaml"
+    tmp = target.with_suffix(".yaml.tmp")
+    try:
+        tmp.write_text(dumped, encoding="utf-8")
+        tmp.replace(target)
+    except OSError as e:
+        return str(e)
+    return None
 
 
 # --- Shared HTML style + sidebar (W11 T1) ---------------------------------
@@ -736,12 +829,58 @@ _SETTINGS_HTML = """\
     <div class="bad">{{ saved_err }}</div>
     {% endif %}
 
+    <h2>Quick settings</h2>
+    <div class="note">
+      <strong>Caution:</strong> Saving the quick form rewrites <code>config.yaml</code> from scratch.
+      Comments will be lost. Use the raw editor below for full control.
+    </div>
+    <form method="post" action="/settings/quick">
+      <label for="model">ai.model</label>
+      <input type="text" id="model" name="model" value="{{ ai_model or '' }}">
+
+      <label for="endpoint">ai.endpoint</label>
+      <input type="text" id="endpoint" name="endpoint" value="{{ ai_endpoint or '' }}">
+
+      <label for="terms">search.terms <span class="meta">— one per line</span></label>
+      <textarea id="terms" name="terms" rows="4">{{ terms_text }}</textarea>
+
+      <label for="locations">search.locations <span class="meta">— one per line</span></label>
+      <textarea id="locations" name="locations" rows="3">{{ locations_text }}</textarea>
+
+      <label for="hours_old">search.hours_old</label>
+      <input type="number" id="hours_old" name="hours_old" min="1" step="1" value="{{ hours_old or '' }}">
+
+      <label for="results_per_term">search.results_per_term</label>
+      <input type="number" id="results_per_term" name="results_per_term" min="1" step="1" value="{{ results_per_term or '' }}">
+
+      <label for="is_remote"><input type="checkbox" id="is_remote" name="is_remote" {% if is_remote %}checked{% endif %}> search.is_remote (include remote jobs)</label>
+
+      <label for="confidence_threshold">classification.confidence_threshold</label>
+      <input type="number" id="confidence_threshold" name="confidence_threshold" min="0" max="1" step="0.05" value="{{ confidence_threshold if confidence_threshold is not none else '' }}">
+
+      <label for="description_max_chars">classification.description_max_chars</label>
+      <input type="number" id="description_max_chars" name="description_max_chars" min="100" step="50" value="{{ description_max_chars or '' }}">
+
+      <label for="reject_words">reject_words <span class="meta">— one per line</span></label>
+      <textarea id="reject_words" name="reject_words" rows="3">{{ reject_words_text }}</textarea>
+
+      <label for="desired_gics">desired_gics <span class="meta">— one per line</span></label>
+      <textarea id="desired_gics" name="desired_gics" rows="3">{{ desired_gics_text }}</textarea>
+
+      <label for="retention_days">database.retention_days</label>
+      <input type="number" id="retention_days" name="retention_days" min="1" step="1" value="{{ retention_days or '' }}">
+
+      <button type="submit">Save quick settings</button>
+    </form>
+
+    <h2>Raw editor</h2>
+    <div class="note">
+      <strong>Note:</strong> The DB schema is auto-migrated on every <code>jobsearch serve</code> startup. Config migration is a one-shot: run <code>jobsearch migrate config</code>.
+    </div>
+
     <form method="post" action="/settings/save">
       <input type="hidden" name="section" value="profile">
       <label for="profile">profile.yaml <span class="meta">— your job-search preferences (editable)</span></label>
-      <div class="note">
-        <strong>Note:</strong> The DB schema is auto-migrated on every <code>jobsearch serve</code> startup. Config migration is a one-shot: run <code>jobsearch migrate config</code>.
-      </div>
       <textarea id="profile" name="content" rows="20">{{ profile_content }}</textarea>
       <button type="submit">Save profile.yaml</button>
     </form>
@@ -782,6 +921,39 @@ def _query_jobs_total(db_path: str) -> int:
         return int(row[0]) if row else 0
     finally:
         conn.close()
+
+
+def _settings_quick_kwargs() -> dict[str, Any]:
+    """Read config.yaml and return kwargs for `_render_settings()`.
+
+    Used by both the GET /settings route and the POST /settings/quick error
+    re-render path so the quick form is always populated with current values.
+    """
+    cfg = _load_config_dict()
+    ai = cfg.get("ai", {}) if isinstance(cfg.get("ai"), dict) else {}
+    search = cfg.get("search", {}) if isinstance(cfg.get("search"), dict) else {}
+    classification = (
+        cfg.get("classification", {}) if isinstance(cfg.get("classification"), dict) else {}
+    )
+    database = cfg.get("database", {}) if isinstance(cfg.get("database"), dict) else {}
+    return dict(
+        ai_model=str(ai.get("model", "") or ""),
+        ai_endpoint=str(ai.get("endpoint", "") or ""),
+        terms_text=_format_list_field(search.get("terms")),
+        locations_text=_format_list_field(search.get("locations")),
+        hours_old=int(search.get("hours_old", 0) or 0),
+        results_per_term=int(search.get("results_per_term", 0) or 0),
+        is_remote=bool(search.get("is_remote", False)),
+        confidence_threshold=(
+            float(classification["confidence_threshold"])
+            if "confidence_threshold" in classification
+            else None
+        ),
+        description_max_chars=int(classification.get("description_max_chars", 0) or 0),
+        reject_words_text=_format_list_field(cfg.get("reject_words")),
+        desired_gics_text=_format_list_field(cfg.get("desired_gics")),
+        retention_days=int(database.get("retention_days", 0) or 0),
+    )
 
 
 def _is_run_alive(request: Request) -> bool:
@@ -899,6 +1071,18 @@ def _render_settings(
     active_page: str = "settings",
     is_running: bool = False,
     jobs_total: int = 0,
+    ai_model: str = "",
+    ai_endpoint: str = "",
+    terms_text: str = "",
+    locations_text: str = "",
+    hours_old: int = 0,
+    results_per_term: int = 0,
+    is_remote: bool = False,
+    confidence_threshold: float | None = None,
+    description_max_chars: int = 0,
+    reject_words_text: str = "",
+    desired_gics_text: str = "",
+    retention_days: int = 0,
 ) -> HTMLResponse:
     from jinja2 import BaseLoader, Environment
 
@@ -911,6 +1095,18 @@ def _render_settings(
         saved_err=saved_err,
         page_style=_PAGE_STYLE,
         sidebar=_render_sidebar(active_page, is_running, jobs_total),
+        ai_model=ai_model,
+        ai_endpoint=ai_endpoint,
+        terms_text=terms_text,
+        locations_text=locations_text,
+        hours_old=hours_old,
+        results_per_term=results_per_term,
+        is_remote=is_remote,
+        confidence_threshold=confidence_threshold,
+        description_max_chars=description_max_chars,
+        reject_words_text=reject_words_text,
+        desired_gics_text=desired_gics_text,
+        retention_days=retention_days,
     )
     return HTMLResponse(html)
 
@@ -1023,14 +1219,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
         )
 
     @app.get("/settings", response_class=HTMLResponse)
-    def html_settings(request: Request) -> HTMLResponse:
+    def html_settings(request: Request, saved: str | None = None) -> HTMLResponse:
         db = request.app.state.db_path
+        flash_ok = "Quick settings saved." if saved == "1" else None
         return _render_settings(
             config_content=_read_config_yaml(),
             profile_content=_read_profile_yaml(),
+            saved_ok=flash_ok,
             active_page="settings",
             is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
+            **_settings_quick_kwargs(),
         )
 
     @app.post("/settings/save", response_class=HTMLResponse)
@@ -1047,6 +1246,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 active_page="settings",
                 is_running=_is_run_alive(request),
                 jobs_total=_query_jobs_total(db),
+                **_settings_quick_kwargs(),
             )
 
         try:
@@ -1070,6 +1270,98 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return _render(saved_ok="profile.yaml saved successfully.")
 
         return _render(saved_err="Unknown section: must be 'config' or 'profile'.")
+
+    @app.post("/settings/quick", response_class=HTMLResponse)
+    async def settings_quick(request: Request) -> HTMLResponse:
+        """Save the quick-settings form back to config.yaml.
+
+        Each field is applied via `_update_config_value`. On success we
+        redirect to `/settings` with a `saved=1` query param that the page
+        can use to show a green flash.
+        """
+        db = request.app.state.db_path
+
+        def _render(saved_ok: str | None = None, saved_err: str | None = None) -> HTMLResponse:
+            return _render_settings(
+                config_content=_read_config_yaml(),
+                profile_content=_read_profile_yaml(),
+                saved_ok=saved_ok,
+                saved_err=saved_err,
+                active_page="settings",
+                is_running=_is_run_alive(request),
+                jobs_total=_query_jobs_total(db),
+                **_settings_quick_kwargs(),
+            )
+
+        try:
+            form = await request.form()
+        except Exception:
+            return _render(saved_err="Could not parse form submission. (Is python-multipart installed?)")
+
+        def _str(name: str) -> str:
+            v = form.get(name)
+            return str(v).strip() if v is not None else ""
+
+        try:
+            # ai.*
+            if (err := _update_config_value("ai.model", _str("model"))):
+                return _render(saved_err=f"ai.model: {err}")
+            if (err := _update_config_value("ai.endpoint", _str("endpoint"))):
+                return _render(saved_err=f"ai.endpoint: {err}")
+
+            # search.* — booleans, ints, and lists
+            if (err := _update_config_value("search.terms", _parse_list_field(_str("terms")))):
+                return _render(saved_err=f"search.terms: {err}")
+            if (err := _update_config_value("search.locations", _parse_list_field(_str("locations")))):
+                return _render(saved_err=f"search.locations: {err}")
+            try:
+                hours_old_val = int(_str("hours_old") or 0)
+            except ValueError:
+                return _render(saved_err="search.hours_old must be an integer")
+            if (err := _update_config_value("search.hours_old", hours_old_val)):
+                return _render(saved_err=f"search.hours_old: {err}")
+            try:
+                rpt_val = int(_str("results_per_term") or 0)
+            except ValueError:
+                return _render(saved_err="search.results_per_term must be an integer")
+            if (err := _update_config_value("search.results_per_term", rpt_val)):
+                return _render(saved_err=f"search.results_per_term: {err}")
+            if (err := _update_config_value("search.is_remote", "is_remote" in form)):
+                return _render(saved_err=f"search.is_remote: {err}")
+
+            # classification.*
+            conf_text = _str("confidence_threshold")
+            if conf_text:
+                try:
+                    conf_val: float | None = float(conf_text)
+                except ValueError:
+                    return _render(saved_err="classification.confidence_threshold must be a number")
+                if (err := _update_config_value("classification.confidence_threshold", conf_val)):
+                    return _render(saved_err=f"classification.confidence_threshold: {err}")
+            try:
+                dmc_val = int(_str("description_max_chars") or 0)
+            except ValueError:
+                return _render(saved_err="classification.description_max_chars must be an integer")
+            if (err := _update_config_value("classification.description_max_chars", dmc_val)):
+                return _render(saved_err=f"classification.description_max_chars: {err}")
+
+            # top-level lists
+            if (err := _update_config_value("reject_words", _parse_list_field(_str("reject_words")))):
+                return _render(saved_err=f"reject_words: {err}")
+            if (err := _update_config_value("desired_gics", _parse_list_field(_str("desired_gics")))):
+                return _render(saved_err=f"desired_gics: {err}")
+
+            # database.retention_days
+            try:
+                ret_val = int(_str("retention_days") or 0)
+            except ValueError:
+                return _render(saved_err="database.retention_days must be an integer")
+            if (err := _update_config_value("database.retention_days", ret_val)):
+                return _render(saved_err=f"database.retention_days: {err}")
+        except Exception as e:  # pragma: no cover — defensive
+            return _render(saved_err=f"Unexpected error: {e}")
+
+        return RedirectResponse(url="/settings?saved=1", status_code=303)
 
     # --- Manual run / stop (W11 T3) ---
 
