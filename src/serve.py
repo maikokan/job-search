@@ -517,6 +517,8 @@ main.main h1:first-child { margin-top: 0; }
 .badge.red   { background: rgba(255,90,95,0.12);  color: var(--red);   border-color: rgba(255,90,95,0.35); }
 .badge.amber { background: rgba(245,165,36,0.12); color: var(--amber); border-color: rgba(245,165,36,0.35); }
 .badge.blue  { background: rgba(79,140,255,0.12); color: var(--accent-2); border-color: rgba(79,140,255,0.35); }
+.badge.ok    { background: rgba(52,199,89,0.12); color: var(--green); border-color: rgba(52,199,89,0.35); }
+.badge.error { background: rgba(255,90,95,0.12); color: var(--red);   border-color: rgba(255,90,95,0.35); }
 
 /* Tables ------------------------------------------------------------ */
 table {
@@ -531,10 +533,53 @@ th, td { padding: 0.6rem 0.85rem; text-align: left;
          border-bottom: 1px solid var(--border); }
 th { background: var(--panel-2); font-weight: 600;
      color: var(--text-dim); text-transform: uppercase;
-     font-size: 0.75rem; letter-spacing: 0.05em; }
+     font-size: 0.75rem; letter-spacing: 0.05em;
+     position: sticky; top: 0; z-index: 10; }
 tr:last-child td { border-bottom: none; }
 tr { transition: background 0.1s; }
 tbody tr:hover { background: var(--panel-2); }
+
+/* Title truncation helper ------------------------------------------ */
+.title-cell { max-width: 360px; white-space: nowrap; overflow: hidden;
+              text-overflow: ellipsis; display: inline-block; vertical-align: bottom; }
+
+/* Active-run banner ------------------------------------------------ */
+.running-banner {
+  background: rgba(79,140,255,0.10);
+  border: 1px solid rgba(79,140,255,0.35);
+  border-radius: var(--radius);
+  padding: 0.85rem 1.1rem;
+  margin: 0 0 1.25rem;
+  display: flex; align-items: center; gap: 0.6rem;
+  color: var(--accent-2);
+  font-weight: 600;
+}
+.running-banner .dot {
+  display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+  background: var(--green); box-shadow: 0 0 8px var(--green);
+}
+
+/* Animations ------------------------------------------------------- */
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.45; }
+}
+.pulse { animation: pulse 2s ease-in-out infinite; }
+
+/* Empty state ------------------------------------------------------ */
+.empty-state {
+  text-align: center;
+  padding: 3rem 1rem;
+  color: var(--text-dim);
+  background: var(--panel);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  margin: 1rem 0;
+}
+.empty-state .icon { font-size: 2.2rem; display: block; margin-bottom: 0.5rem; }
+.empty-state .hint { color: var(--text-dim); font-size: 0.9rem; margin-top: 0.5rem; }
+.empty-state .hint code { background: var(--panel-2); padding: 0.1rem 0.4rem;
+                          border-radius: 4px; }
 
 /* Forms & alerts ---------------------------------------------------- */
 .actions { margin: 1rem 0; display: flex; gap: 0.5rem; }
@@ -615,7 +660,7 @@ _SIDEBAR_HTML = """\
     </form>
     {% else %}
     <form method="post" action="/run">
-      <button type="submit" class="btn">Run now</button>
+      <button type="submit" class="btn" onclick="this.disabled=true; this.textContent='Starting...'; this.form.submit();">Run now</button>
     </form>
     {% endif %}
   </div>
@@ -655,19 +700,27 @@ _INDEX_HTML = """\
     <h1>Active Jobs</h1>
     {% if jobs %}
     <table>
-      <tr><th>Title</th><th>Company</th><th>Location</th><th>Status</th><th>Scraped</th></tr>
-      {% for j in jobs %}
-      <tr>
-        <td><a href="/jobs/{{ j.id }}">{{ j.title or '(untitled)' }}</a></td>
-        <td>{{ j.company or '—' }}</td>
-        <td>{{ j.location or '—' }}</td>
-        <td><span class="badge {% if j.status == 'active' %}green{% elif j.status == 'rejected' %}red{% else %}blue{% endif %}">{{ j.status }}</span></td>
-        <td>{{ format_dt(j.scraped_at) }}</td>
-      </tr>
-      {% endfor %}
+      <thead>
+        <tr><th>Title</th><th>Company</th><th>Location</th><th>Status</th><th>Scraped</th></tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td><a class="title-cell" href="/jobs/{{ j.id }}" title="{{ j.title or '(untitled)' }}">{{ j.title or '(untitled)' }}</a></td>
+          <td>{{ j.company or '—' }}</td>
+          <td>{{ j.location or '—' }}</td>
+          <td><span class="badge {% if j.status == 'active' %}green{% elif j.status == 'rejected' %}red{% else %}blue{% endif %}">{{ j.status }}</span></td>
+          <td>{{ format_dt(j.scraped_at) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
     </table>
     {% else %}
-    <p class="empty">no jobs yet — run <code>jobsearch run</code> to populate the DB.</p>
+    <div class="empty-state">
+      <span class="icon" aria-hidden="true">📭</span>
+      <div>No jobs yet.</div>
+      <div class="hint">Hit <code>Run now</code> in the sidebar — or run <code>jobsearch run</code> from the shell.</div>
+    </div>
     {% endif %}
   </main>
 </body>
@@ -734,27 +787,43 @@ _RUNS_HTML = """\
     <h1>Run History</h1>
     {% if runs %}
     <table>
-      <tr>
-        <th>#</th><th>Started</th><th>Duration</th><th>Scraped</th><th>New</th>
-        <th>LLM</th><th>✓</th><th>✗</th><th>?</th><th>Error</th>
-      </tr>
-      {% for r in runs %}
-      <tr>
-        <td>{{ r.id }}</td>
-        <td>{{ format_dt(r.started_at) }}</td>
-        <td>{% if r.started_at and r.finished_at %}{{ _calc_duration(r.started_at, r.finished_at) }}{% else %}—{% endif %}</td>
-        <td>{{ r.jobs_scraped or 0 }}</td>
-        <td>{{ r.jobs_new or 0 }}</td>
-        <td>{{ r.llm_calls_made or 0 }}</td>
-        <td>{{ r.jobs_notified or 0 }}</td>
-        <td>{{ r.jobs_rejected or 0 }}</td>
-        <td>{{ r.jobs_uncertain or 0 }}</td>
-        <td class="err">{% if r.error %}{{ r.error[:60] }}{% else %}<span class="ok">—</span>{% endif %}</td>
-      </tr>
-      {% endfor %}
+      <thead>
+        <tr>
+          <th>#</th><th>Started</th><th>Status</th><th>Duration</th><th>Scraped</th><th>New</th>
+          <th>LLM</th><th>✓</th><th>✗</th><th>?</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in runs %}
+        <tr>
+          <td>{{ r.id }}</td>
+          <td>{{ format_dt(r.started_at) }}</td>
+          <td>
+            {% if r.error %}
+              <span class="badge error" title="{{ r.error }}">error</span>
+            {% elif r.finished_at %}
+              <span class="badge ok">ok</span>
+            {% else %}
+              <span class="badge blue pulse">running</span>
+            {% endif %}
+          </td>
+          <td>{% if r.started_at and r.finished_at %}{{ _calc_duration(r.started_at, r.finished_at) }}{% else %}—{% endif %}</td>
+          <td>{{ r.jobs_scraped or 0 }}</td>
+          <td>{{ r.jobs_new or 0 }}</td>
+          <td>{{ r.llm_calls_made or 0 }}</td>
+          <td>{{ r.jobs_notified or 0 }}</td>
+          <td>{{ r.jobs_rejected or 0 }}</td>
+          <td>{{ r.jobs_uncertain or 0 }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
     </table>
     {% else %}
-    <p class="empty">No runs recorded yet — run <code>jobsearch run</code> to populate.</p>
+    <div class="empty-state">
+      <span class="icon" aria-hidden="true">📊</span>
+      <div>No runs recorded yet.</div>
+      <div class="hint">Hit <code>Run now</code> in the sidebar — or run <code>jobsearch run</code> from the shell.</div>
+    </div>
     {% endif %}
   </main>
 </body>
@@ -773,6 +842,12 @@ _UI_HTML = """\
   {{ sidebar|safe }}
   <main class="main">
     <h1>Dashboard</h1>
+    {% if is_running %}
+    <div class="running-banner">
+      <span class="dot pulse"></span>
+      <span>Currently running… live updates on refresh.</span>
+    </div>
+    {% endif %}
     <div class="cards">
       <div class="card"><h3>Last Run</h3><div class="value {% if not last_run %}dim{% endif %}">{% if last_run %}{{ format_dt(last_run.started_at) }}{% else %}—{% endif %}</div></div>
       <div class="card"><h3>Jobs Scraped</h3><div class="value">{% if last_run %}{{ last_run.jobs_scraped or 0 }}{% else %}—{% endif %}</div></div>
@@ -787,23 +862,40 @@ _UI_HTML = """\
     {% if last_run %}
     <h2>Recent Runs</h2>
     <table>
-      <tr><th>#</th><th>Started</th><th>Duration</th><th>Scraped</th><th>New</th><th>LLM</th><th>✓</th><th>✗</th><th>?</th></tr>
-      {% for r in recent_runs %}
-      <tr>
-        <td>{{ r.id }}</td>
-        <td>{{ format_dt(r.started_at) }}</td>
-        <td>{% if r.started_at and r.finished_at %}{{ _calc_duration(r.started_at, r.finished_at) }}{% else %}—{% endif %}</td>
-        <td>{{ r.jobs_scraped or 0 }}</td>
-        <td>{{ r.jobs_new or 0 }}</td>
-        <td>{{ r.llm_calls_made or 0 }}</td>
-        <td>{{ r.jobs_notified or 0 }}</td>
-        <td>{{ r.jobs_rejected or 0 }}</td>
-        <td>{{ r.jobs_uncertain or 0 }}</td>
-      </tr>
-      {% endfor %}
+      <thead>
+        <tr><th>#</th><th>Started</th><th>Status</th><th>Duration</th><th>Scraped</th><th>New</th><th>LLM</th><th>✓</th><th>✗</th><th>?</th></tr>
+      </thead>
+      <tbody>
+        {% for r in recent_runs %}
+        <tr>
+          <td>{{ r.id }}</td>
+          <td>{{ format_dt(r.started_at) }}</td>
+          <td>
+            {% if r.error %}
+              <span class="badge error" title="{{ r.error }}">error</span>
+            {% elif r.finished_at %}
+              <span class="badge ok">ok</span>
+            {% else %}
+              <span class="badge blue pulse">running</span>
+            {% endif %}
+          </td>
+          <td>{% if r.started_at and r.finished_at %}{{ _calc_duration(r.started_at, r.finished_at) }}{% else %}—{% endif %}</td>
+          <td>{{ r.jobs_scraped or 0 }}</td>
+          <td>{{ r.jobs_new or 0 }}</td>
+          <td>{{ r.llm_calls_made or 0 }}</td>
+          <td>{{ r.jobs_notified or 0 }}</td>
+          <td>{{ r.jobs_rejected or 0 }}</td>
+          <td>{{ r.jobs_uncertain or 0 }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
     </table>
     {% else %}
-    <p class="empty">No runs yet. Hit "Run now" in the sidebar to start one.</p>
+    <div class="empty-state">
+      <span class="icon" aria-hidden="true">📊</span>
+      <div>No runs yet.</div>
+      <div class="hint">Hit <code>Run now</code> in the sidebar to trigger a manual pipeline run.</div>
+    </div>
     {% endif %}
   </main>
 </body>
@@ -1056,6 +1148,7 @@ def _render_dashboard(
         format_dt=_format_datetime,
         _calc_duration=_calc_duration,
         error=last_run.get("error") if last_run else None,
+        is_running=is_running,
         page_style=_PAGE_STYLE,
         sidebar=_render_sidebar(active_page, is_running, jobs_total),
     )
