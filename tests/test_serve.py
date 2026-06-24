@@ -655,3 +655,120 @@ def test_dashboard_shows_running_indicator_when_alive(tmp_path):
             except Exception:
                 proc.kill()
                 proc.wait(timeout=2)
+
+
+# --- GICS column-browser data builder -----------------------------------
+
+
+def test_build_gics_tree_json_shape():
+    """Tree builder must return the 4-level JSON shape used by the JS
+    column browser: sector → group → industry → sub-industry.
+    """
+    import json
+
+    from src.serve import _build_gics_tree_json
+
+    tree = json.loads(_build_gics_tree_json())
+
+    # 11 sectors per GICS
+    assert len(tree) == 11
+    sector = tree[0]
+    assert set(sector.keys()) == {"c", "n", "g"}
+    assert sector["c"] == "10"
+    assert sector["n"] == "Energy"
+
+    # Drill into first sub-industry
+    sub = sector["g"][0]["i"][0]["s"][0]
+    assert set(sub.keys()) == {"c", "n"}
+    assert sub["c"] == "10101010"
+    assert sub["n"] == "Oil & Gas Drilling"
+
+
+def test_build_gics_tree_contains_known_codes():
+    """Spot-check that well-known codes (from the user's desired_gics
+    config) appear in the tree with their real names.
+    """
+    import json
+
+    from src.serve import _build_gics_tree_json
+
+    tree = json.loads(_build_gics_tree_json())
+    flat = {
+        sub["c"]: sub["n"]
+        for s in tree
+        for g in s["g"]
+        for i in g["i"]
+        for sub in i["s"]
+    }
+
+    # Banks (40 sector), Financial Services (4020 group), REITs (60 sector)
+    assert flat["40101010"] == "Diversified Banks"
+    assert flat["40203020"] == "Investment Banking & Brokerage"
+    assert flat["60108050"] == "Data Center REITs"
+    assert flat["20202020"] == "Research & Consulting Services"
+
+
+def test_build_gics_tree_is_cached():
+    """Subsequent calls return the same string (cached at module level)."""
+    from src.serve import _build_gics_tree_json
+
+    a = _build_gics_tree_json()
+    b = _build_gics_tree_json()
+    assert a is b  # Same object — module-level cache
+
+
+def test_parse_list_field_accepts_commas():
+    """The desired_gics hidden textarea is JS-joined with commas. The
+    server-side parser must split on commas (in addition to newlines)
+    so saves from the column browser round-trip correctly.
+    """
+    from src.serve import _parse_list_field
+
+    assert _parse_list_field("40101010,40203020,60108050") == [
+        "40101010",
+        "40203020",
+        "60108050",
+    ]
+    assert _parse_list_field("a\nb\nc") == ["a", "b", "c"]
+    # Mixed (shouldn't happen in practice but be defensive)
+    assert _parse_list_field("a,b\nc") == ["a", "b", "c"]
+    assert _parse_list_field("  a  ,\n  b  \n") == ["a", "b"]
+    assert _parse_list_field("") == []
+
+
+def test_settings_page_includes_gics_tree_json():
+    """GET /settings must inject the GICS tree as JSON so the column
+    browser can render without a separate fetch.
+    """
+    from src.serve import _build_gics_tree_json
+
+    app = create_app()
+    client = TestClient(app)
+    resp = client.get("/settings")
+    assert resp.status_code == 200
+    # The injected JSON contains sector names + sub-industry codes
+    expected = _build_gics_tree_json()
+    # Response includes the JSON verbatim (the template uses |safe)
+    assert '"Energy"' in resp.text
+    assert "40101010" in resp.text
+    # Also verify our expected JSON is present (matches what we built)
+    assert expected in resp.text
+
+
+def test_settings_button_says_re_run_not_replay():
+    """The job-detail page used to say 'Replay classification' — renamed
+    to 'Re-run classification' for clarity.
+    """
+    import sqlite3
+
+    app = create_app()
+    client = TestClient(app)
+    _seed_db(app.state.db_path)
+    conn = sqlite3.connect(app.state.db_path)
+    row = conn.execute("SELECT id FROM jobs LIMIT 1").fetchone()
+    conn.close()
+    assert row is not None
+    resp = client.get(f"/jobs/{row[0]}")
+    assert resp.status_code == 200
+    assert "Re-run classification" in resp.text
+    assert "Replay classification" not in resp.text
