@@ -640,6 +640,51 @@ textarea { width: 100%; font-family: var(--mono); font-size: 0.85rem;
   aside.sidebar footer { display: none; }
   main.main { padding: 1rem; }
 }
+
+/* GICS Column Browser */
+.gics-browser {
+  display: flex; gap: 0; border: 1px solid var(--border); border-radius: 6px;
+  overflow: hidden; margin: 0.5em 0; height: 280px; background: var(--panel);
+}
+.gics-col {
+  flex: 1; min-width: 0; border-right: 1px solid var(--border); display: flex; flex-direction: column;
+}
+.gics-col:last-child { border-right: none; }
+.gics-col-header {
+  padding: 0.4em 0.6em; font-size: 0.75em; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.04em; color: var(--muted); background: #f8fafc; border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.gics-col-items {
+  flex: 1; overflow-y: auto; font-size: 0.85em;
+}
+.gics-item {
+  padding: 0.35em 0.6em; cursor: pointer; border-bottom: 1px solid #f1f5f9;
+  display: flex; align-items: center; gap: 0.4em; transition: background 0.1s;
+}
+.gics-item:hover { background: #f1f5f9; }
+.gics-item.selected { background: #eff6ff; }
+.gics-item .gics-code { color: var(--muted); font-size: 0.85em; font-family: monospace; }
+.gics-item .gics-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gics-item .gics-check { width: 14px; height: 14px; cursor: pointer; flex-shrink: 0; }
+.gics-current {
+  display: flex; flex-wrap: wrap; gap: 0.3em; margin: 0.4em 0; min-height: 1.5em;
+}
+.gics-tag {
+  display: inline-flex; align-items: center; gap: 0.25em; padding: 0.15em 0.5em;
+  background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 12px; font-size: 0.8em;
+}
+.gics-tag .remove { cursor: pointer; color: #ef4444; font-weight: bold; }
+.gics-search {
+  width: 100%; padding: 0.4em 0.6em; border: 1px solid var(--border); border-radius: 4px;
+  font-size: 0.85em; margin: 0.4em 0; box-sizing: border-box;
+}
+.gics-actions { display: flex; gap: 0.5em; margin: 0.3em 0; }
+.btn-small {
+  padding: 0.25em 0.75em; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel); cursor: pointer; font-size: 0.8em; color: var(--text);
+}
+.btn-small:hover { background: #f1f5f9; }
 """
 
 _SIDEBAR_HTML = """\
@@ -697,7 +742,12 @@ _INDEX_HTML = """\
 <body>
   {{ sidebar|safe }}
   <main class="main">
-    <h1>Active Jobs</h1>
+    <h1>Jobs</h1>
+    <div class="filter-bar">
+      <a href="/" class="filter-pill {% if not current_status %}active{% endif %}">All</a>
+      <a href="/jobs?status=active" class="filter-pill {% if current_status == 'active' %}active{% endif %}">Active</a>
+      <a href="/jobs?status=rejected" class="filter-pill {% if current_status == 'rejected' %}active{% endif %}">Rejected</a>
+    </div>
     {% if jobs %}
     <table>
       <thead>
@@ -755,7 +805,7 @@ _JOB_DETAIL_HTML = """\
     </div>
     {% if job.description %}
     <h2>Description</h2>
-    <pre>{{ job.description }}</pre>
+    <div class="description-box">{{ job.description }}</div>
     {% endif %}
     <h2>Verdicts ({{ verdicts|length }})</h2>
     {% for v in verdicts %}
@@ -845,7 +895,7 @@ _UI_HTML = """\
     {% if is_running %}
     <div class="running-banner">
       <span class="dot pulse"></span>
-      <span>Currently running… live updates on refresh.</span>
+      <span>Currently running{% if run_stage %}: {{ run_stage }}{% endif %}…</span>
     </div>
     {% endif %}
     <div class="cards">
@@ -956,8 +1006,32 @@ _SETTINGS_HTML = """\
       <label for="reject_words">reject_words <span class="meta">— one per line</span></label>
       <textarea id="reject_words" name="reject_words" rows="3">{{ reject_words_text }}</textarea>
 
-      <label for="desired_gics">desired_gics <span class="meta">— one per line</span></label>
-      <textarea id="desired_gics" name="desired_gics" rows="3">{{ desired_gics_text }}</textarea>
+      <label>desired_gics <span class="meta">— click columns to browse, check to select</span></label>
+      <div class="gics-current" id="gics-current"></div>
+      <div class="gics-browser">
+        <div class="gics-col" id="gics-col-0">
+          <div class="gics-col-header">Sectors</div>
+          <div class="gics-col-items" id="gics-items-0"></div>
+        </div>
+        <div class="gics-col" id="gics-col-1">
+          <div class="gics-col-header">Industry Groups</div>
+          <div class="gics-col-items" id="gics-items-1"></div>
+        </div>
+        <div class="gics-col" id="gics-col-2">
+          <div class="gics-col-header">Industries</div>
+          <div class="gics-col-items" id="gics-items-2"></div>
+        </div>
+        <div class="gics-col" id="gics-col-3">
+          <div class="gics-col-header">Sub-Industries</div>
+          <div class="gics-col-items" id="gics-items-3"></div>
+        </div>
+      </div>
+      <input type="text" class="gics-search" id="gics-search" placeholder="Search sub-industries...">
+      <div class="gics-actions">
+        <button type="button" class="btn-small" onclick="gicsSelectAll()">Select All Visible</button>
+        <button type="button" class="btn-small" onclick="gicsClearAll()">Clear All</button>
+      </div>
+      <textarea id="desired_gics" name="desired_gics" style="display:none">{{ desired_gics_text }}</textarea>
 
       <label for="retention_days">database.retention_days</label>
       <input type="number" id="retention_days" name="retention_days" min="1" step="1" value="{{ retention_days or '' }}">
@@ -985,6 +1059,158 @@ _SETTINGS_HTML = """\
     </form>
   </main>
 </body>
+
+<script>
+(function() {
+  const DATA = [{"c":"10","n":"Energy","g":[{"c":"1010","n":"Group 1010","i":[{"c":"101010","n":"Industry 101010","s":[{"c":"10101010","n":"Oil & Gas Drilling"},{"c":"10101020","n":"Oil & Gas Equipment & Services"}]},{"c":"101020","n":"Industry 101020","s":[{"c":"10102010","n":"Integrated Oil & Gas"},{"c":"10102020","n":"Oil & Gas Exploration & Production"},{"c":"10102030","n":"Oil & Gas Refining & Marketing"},{"c":"10102040","n":"Oil & Gas Storage & Transportation"},{"c":"10102050","n":"Coal & Consumable Fuels"}]}]}]},{"c":"15","n":"Materials","g":[{"c":"1510","n":"Group 1510","i":[{"c":"151010","n":"Industry 151010","s":[{"c":"15101010","n":"Commodity Chemicals"},{"c":"15101020","n":"Diversified Chemicals"},{"c":"15101030","n":"Fertilizers & Agricultural Chemicals"},{"c":"15101040","n":"Industrial Gases"},{"c":"15101050","n":"Specialty Chemicals"}]},{"c":"151020","n":"Industry 151020","s":[{"c":"15102010","n":"Construction Materials"}]},{"c":"151030","n":"Industry 151030","s":[{"c":"15103010","n":"Metal, Glass & Plastic Containers "},{"c":"15103020","n":"Paper & Plastic Packaging Products & Materials"}]},{"c":"151040","n":"Industry 151040","s":[{"c":"15104010","n":"Aluminum"},{"c":"15104020","n":"Diversified Metals & Mining"},{"c":"15104025","n":"Copper"},{"c":"15104030","n":"Gold"},{"c":"15104040","n":"Precious Metals & Minerals"},{"c":"15104045","n":"Silver"},{"c":"15104050","n":"Steel"}]},{"c":"151050","n":"Industry 151050","s":[{"c":"15105010","n":"Forest Products"},{"c":"15105020","n":"Paper Products"}]}]}]},{"c":"20","n":"Capital Goods","g":[{"c":"2010","n":"Group 2010","i":[{"c":"201010","n":"Industry 201010","s":[{"c":"20101010","n":"Aerospace & Defense"}]},{"c":"201020","n":"Industry 201020","s":[{"c":"20102010","n":"Building Products"}]},{"c":"201030","n":"Industry 201030","s":[{"c":"20103010","n":"Construction & Engineering"}]},{"c":"201040","n":"Industry 201040","s":[{"c":"20104010","n":"Electrical Components & Equipment"},{"c":"20104020","n":"Heavy Electrical Equipment"}]},{"c":"201050","n":"Industry 201050","s":[{"c":"20105010","n":"Industrial Conglomerates"}]},{"c":"201060","n":"Industry 201060","s":[{"c":"20106010","n":"Construction Machinery & Heavy Transportation Equipment"},{"c":"20106015","n":"Agricultural & Farm Machinery"},{"c":"20106020","n":"Industrial Machinery & Supplies & Components"}]},{"c":"201070","n":"Industry 201070","s":[{"c":"20107010","n":"Trading Companies & Distributors"}]}]},{"c":"2020","n":"Group 2020","i":[{"c":"202010","n":"Industry 202010","s":[{"c":"20201010","n":"Commercial Printing"},{"c":"20201050","n":"Environmental & Facilities Services"},{"c":"20201060","n":"Office Services & Supplies"},{"c":"20201070","n":"Diversified Support Services"},{"c":"20201080","n":"Security & Alarm Services"}]},{"c":"202020","n":"Industry 202020","s":[{"c":"20202010","n":"Human Resource & Employment Services"},{"c":"20202020","n":"Research & Consulting Services"},{"c":"20202030","n":"Data Processing & Outsourced Services"}]}]},{"c":"2030","n":"Group 2030","i":[{"c":"203010","n":"Industry 203010","s":[{"c":"20301010","n":"Air Freight & Logistics"}]},{"c":"203020","n":"Industry 203020","s":[{"c":"20302010","n":"Passenger Airlines"}]},{"c":"203030","n":"Industry 203030","s":[{"c":"20303010","n":"Marine Transportation"}]},{"c":"203040","n":"Industry 203040","s":[{"c":"20304010","n":"Rail Transportation"},{"c":"20304030","n":"Cargo Ground Transportation"},{"c":"20304040","n":"Passenger Ground Transportation"}]},{"c":"203050","n":"Industry 203050","s":[{"c":"20305010","n":"Airport Services"},{"c":"20305020","n":"Highways & Railtracks"},{"c":"20305030","n":"Marine Ports & Services"}]}]}]},{"c":"25","n":"Commercial & Prof. Services","g":[{"c":"2510","n":"Group 2510","i":[{"c":"251010","n":"Industry 251010","s":[{"c":"25101010","n":"Automotive Parts & Equipment"},{"c":"25101020","n":"Tires & Rubber"}]},{"c":"251020","n":"Industry 251020","s":[{"c":"25102010","n":"Automobile Manufacturers"},{"c":"25102020","n":"Motorcycle Manufacturers"}]}]},{"c":"2520","n":"Group 2520","i":[{"c":"252010","n":"Industry 252010","s":[{"c":"25201010","n":"Consumer Electronics"},{"c":"25201020","n":"Home Furnishings"},{"c":"25201030","n":"Homebuilding"},{"c":"25201040","n":"Household Appliances"},{"c":"25201050","n":"Housewares & Specialties"}]}]},{"c":"2530","n":"Group 2530","i":[{"c":"253010","n":"Industry 253010","s":[{"c":"25301010","n":"Leisure Products"},{"c":"25301020","n":"Apparel, Accessories & Luxury Goods"},{"c":"25301030","n":"Footwear"},{"c":"25301040","n":"Textiles"}]}]},{"c":"2540","n":"Group 2540","i":[{"c":"254010","n":"Industry 254010","s":[{"c":"25401010","n":"Casinos & Gaming"},{"c":"25401020","n":"Hotels, Resorts & Cruise Lines"},{"c":"25401030","n":"Leisure Facilities"},{"c":"25401040","n":"Restaurants"}]},{"c":"254020","n":"Industry 254020","s":[{"c":"25402010","n":"Education Services"},{"c":"25402020","n":"Specialized Consumer Services"}]}]},{"c":"2550","n":"Group 2550","i":[{"c":"255010","n":"Industry 255010","s":[{"c":"25501010","n":"Distributors"}]},{"c":"255030","n":"Industry 255030","s":[{"c":"25503030","n":"Broadline Retail"}]},{"c":"255040","n":"Industry 255040","s":[{"c":"25504010","n":"Apparel Retail"},{"c":"25504020","n":"Computer & Electronics Retail"},{"c":"25504030","n":"Home Improvement Retail"},{"c":"25504040","n":"Other Specialty Retail"},{"c":"25504050","n":"Automotive Retail"},{"c":"25504060","n":"Homefurnishing Retail"}]}]}]},{"c":"30","n":"Transportation","g":[{"c":"3010","n":"Group 3010","i":[{"c":"301010","n":"Industry 301010","s":[{"c":"30101010","n":"Drug Retail"},{"c":"30101020","n":"Food Distributors"},{"c":"30101030","n":"Food Retail"},{"c":"30101040","n":"Consumer Staples Merchandise Retail"}]}]},{"c":"3020","n":"Group 3020","i":[{"c":"302010","n":"Industry 302010","s":[{"c":"30201010","n":"Brewers"},{"c":"30201020","n":"Distillers & Vintners"},{"c":"30201030","n":"Soft Drinks & Non-alcoholic Beverages"}]},{"c":"302020","n":"Industry 302020","s":[{"c":"30202010","n":"Agricultural Products & Services"},{"c":"30202030","n":"Packaged Foods & Meats"}]},{"c":"302030","n":"Industry 302030","s":[{"c":"30203010","n":"Tobacco"}]}]},{"c":"3030","n":"Group 3030","i":[{"c":"303010","n":"Industry 303010","s":[{"c":"30301010","n":"Household Products"}]},{"c":"303020","n":"Industry 303020","s":[{"c":"30302010","n":"Personal Care Products"}]}]}]},{"c":"35","n":"Automobiles & Components","g":[{"c":"3510","n":"Group 3510","i":[{"c":"351010","n":"Industry 351010","s":[{"c":"35101010","n":"Health Care Equipment"},{"c":"35101020","n":"Health Care Supplies"}]},{"c":"351020","n":"Industry 351020","s":[{"c":"35102010","n":"Health Care Distributors"},{"c":"35102015","n":"Health Care Services"},{"c":"35102020","n":"Health Care Facilities"},{"c":"35102030","n":"Managed Health Care"}]},{"c":"351030","n":"Industry 351030","s":[{"c":"35103010","n":"Health Care Technology"}]}]},{"c":"3520","n":"Group 3520","i":[{"c":"352010","n":"Industry 352010","s":[{"c":"35201010","n":"Biotechnology"}]},{"c":"352020","n":"Industry 352020","s":[{"c":"35202010","n":"Pharmaceuticals"}]},{"c":"352030","n":"Industry 352030","s":[{"c":"35203010","n":"Life Sciences Tools & Services"}]}]}]},{"c":"40","n":"Financials","g":[{"c":"4010","n":"Group 4010","i":[{"c":"401010","n":"Industry 401010","s":[{"c":"40101010","n":"Diversified Banks"},{"c":"40101015","n":"Regional Banks"}]}]},{"c":"4020","n":"Group 4020","i":[{"c":"402010","n":"Industry 402010","s":[{"c":"40201020","n":"Diversified Financial Services"},{"c":"40201030","n":"Multi-Sector Holdings"},{"c":"40201040","n":"Specialized Finance"},{"c":"40201050","n":"Commercial & Residential Mortgage Finance"},{"c":"40201060","n":"Transaction & Payment Processing Services"}]},{"c":"402020","n":"Industry 402020","s":[{"c":"40202010","n":"Consumer Finance"}]},{"c":"402030","n":"Industry 402030","s":[{"c":"40203010","n":"Asset Management & Custody Banks"},{"c":"40203020","n":"Investment Banking & Brokerage"},{"c":"40203030","n":"Diversified Capital Markets"},{"c":"40203040","n":"Financial Exchanges & Data"}]},{"c":"402040","n":"Industry 402040","s":[{"c":"40204010","n":"Mortgage REITs"}]}]},{"c":"4030","n":"Group 4030","i":[{"c":"403010","n":"Industry 403010","s":[{"c":"40301010","n":"Insurance Brokers"},{"c":"40301020","n":"Life & Health Insurance"},{"c":"40301030","n":"Multi-line Insurance"},{"c":"40301040","n":"Property & Casualty Insurance"},{"c":"40301050","n":"Reinsurance"}]}]}]},{"c":"45","n":"Technology","g":[{"c":"4510","n":"Group 4510","i":[{"c":"451020","n":"Industry 451020","s":[{"c":"45102010","n":"IT Consulting & Other Services"},{"c":"45102030","n":"Internet Services & Infrastructure"}]},{"c":"451030","n":"Industry 451030","s":[{"c":"45103010","n":"Application Software"},{"c":"45103020","n":"Systems Software"}]}]},{"c":"4520","n":"Group 4520","i":[{"c":"452010","n":"Industry 452010","s":[{"c":"45201020","n":"Communications Equipment"}]},{"c":"452020","n":"Industry 452020","s":[{"c":"45202030","n":"Technology Hardware, Storage & Peripherals"}]},{"c":"452030","n":"Industry 452030","s":[{"c":"45203010","n":"Electronic Equipment & Instruments "},{"c":"45203015","n":"Electronic Components"},{"c":"45203020","n":"Electronic Manufacturing Services"},{"c":"45203030","n":"Technology Distributors"}]}]},{"c":"4530","n":"Group 4530","i":[{"c":"453010","n":"Industry 453010","s":[{"c":"45301010","n":"Semiconductor Materials & Equipment"},{"c":"45301020","n":"Semiconductors"}]}]}]},{"c":"50","n":"Media & Entertainment","g":[{"c":"5010","n":"Group 5010","i":[{"c":"501010","n":"Industry 501010","s":[{"c":"50101010","n":"Alternative Carriers"},{"c":"50101020","n":"Integrated Telecommunication Services"}]},{"c":"501020","n":"Industry 501020","s":[{"c":"50102010","n":"Wireless Telecommunication Services"}]}]},{"c":"5020","n":"Group 5020","i":[{"c":"502010","n":"Industry 502010","s":[{"c":"50201010","n":"Advertising"},{"c":"50201020","n":"Broadcasting"},{"c":"50201030","n":"Cable & Satellite"},{"c":"50201040","n":"Publishing"}]},{"c":"502020","n":"Industry 502020","s":[{"c":"50202010","n":"Movies & Entertainment"},{"c":"50202020","n":"Interactive Home Entertainment"},{"c":"50202030","n":"Interactive Media & Services"}]}]}]},{"c":"55","n":"Consumer Staples","g":[{"c":"5510","n":"Group 5510","i":[{"c":"551010","n":"Industry 551010","s":[{"c":"55101010","n":"Electric Utilities"}]},{"c":"551020","n":"Industry 551020","s":[{"c":"55102010","n":"Gas Utilities"}]},{"c":"551030","n":"Industry 551030","s":[{"c":"55103010","n":"Multi-Utilities"}]},{"c":"551040","n":"Industry 551040","s":[{"c":"55104010","n":"Water Utilities"}]},{"c":"551050","n":"Industry 551050","s":[{"c":"55105010","n":"Independent Power Producers & Energy Traders"},{"c":"55105020","n":"Renewable Electricity "}]}]}]},{"c":"60","n":"Health Care","g":[{"c":"6010","n":"Group 6010","i":[{"c":"601010","n":"Industry 601010","s":[{"c":"60101010","n":"Diversified REITs"}]},{"c":"601025","n":"Industry 601025","s":[{"c":"60102510","n":"Industrial REITs"}]},{"c":"601030","n":"Industry 601030","s":[{"c":"60103010","n":"Hotel & Resort REITs"}]},{"c":"601040","n":"Industry 601040","s":[{"c":"60104010","n":"Office REITs"}]},{"c":"601050","n":"Industry 601050","s":[{"c":"60105010","n":"Health Care REITs"}]},{"c":"601060","n":"Industry 601060","s":[{"c":"60106010","n":"Multi-Family Residential REITs"},{"c":"60106020","n":"Single-Family Residential REITs"}]},{"c":"601070","n":"Industry 601070","s":[{"c":"60107010","n":"Retail REITs"}]},{"c":"601080","n":"Industry 601080","s":[{"c":"60108010","n":"Other Specialized REITs"},{"c":"60108020","n":"Self-Storage REITs"},{"c":"60108030","n":"Telecom Tower REITs"},{"c":"60108040","n":"Timber REITs"},{"c":"60108050","n":"Data Center REITs"}]}]},{"c":"6020","n":"Group 6020","i":[{"c":"602010","n":"Industry 602010","s":[{"c":"60201010","n":"Diversified Real Estate Activities"},{"c":"60201020","n":"Real Estate Operating Companies"},{"c":"60201030","n":"Real Estate Development"},{"c":"60201040","n":"Real Estate Services"}]}]}]}];
+  const CURRENT = (document.getElementById('desired_gics').value || '').split(',').map(s=>s.trim()).filter(Boolean);
+  let selected = new Set(CURRENT);
+  let colStack = []; // [{data, index}]
+
+  function renderCol(colIdx, items, label) {
+    const container = document.getElementById('gics-items-' + colIdx);
+    const header = container.previousElementSibling;
+    header.textContent = label;
+    container.innerHTML = '';
+    // Clear deeper columns
+    for (let i = colIdx + 1; i < 4; i++) {
+      document.getElementById('gics-items-' + i).innerHTML = '';
+      document.getElementById('gics-col-' + i).querySelector('.gics-col-header').textContent = ['Sectors','Industry Groups','Industries','Sub-Industries'][i];
+    }
+    items.forEach(item => {
+      const div = document.createElement('div');
+      div.className = 'gics-item';
+      if (item.c && selected.has(item.c)) div.classList.add('selected');
+      if (colIdx < 3) {
+        // Parent level — click to expand
+        const arrow = document.createElement('span');
+        arrow.textContent = '▸ ';
+        arrow.style.color = 'var(--muted)';
+        div.appendChild(arrow);
+        const name = document.createElement('span');
+        name.className = 'gics-name';
+        name.textContent = item.n;
+        div.appendChild(name);
+        const code = document.createElement('span');
+        code.className = 'gics-code';
+        code.textContent = item.c;
+        div.appendChild(code);
+        div.onclick = function() {
+          colStack.length = colIdx;
+          colStack.push({data: items, idx: items.indexOf(item)});
+          expandItem(colIdx, item);
+        };
+      } else {
+        // Sub-industry level — checkbox
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'gics-check';
+        cb.checked = selected.has(item.c);
+        cb.onchange = function() {
+          if (this.checked) selected.add(item.c); else selected.delete(item.c);
+          div.classList.toggle('selected', this.checked);
+          syncHidden();
+        };
+        div.appendChild(cb);
+        const name = document.createElement('span');
+        name.className = 'gics-name';
+        name.textContent = item.n;
+        div.appendChild(name);
+        const code = document.createElement('span');
+        code.className = 'gics-code';
+        code.textContent = item.c;
+        div.appendChild(code);
+      }
+      container.appendChild(div);
+    });
+    // Highlight selected parent in breadcrumb
+    if (colStack.length > 0 && colIdx < colStack.length) {
+      const items2 = container.children;
+      const idx = colStack[colIdx].idx;
+      if (idx >= 0 && idx < items2.length) items2[idx].classList.add('selected');
+    }
+  }
+
+  function expandItem(colIdx, item) {
+    if (colIdx === 0) {
+      // Sector → show groups
+      renderCol(1, item.g || [], item.n);
+    } else if (colIdx === 1) {
+      // Group → show industries
+      renderCol(2, item.i || [], item.n);
+    } else if (colIdx === 2) {
+      // Industry → show sub-industries
+      renderCol(3, item.s || [], item.n);
+    }
+  }
+
+  function syncHidden() {
+    document.getElementById('desired_gics').value = Array.from(selected).sort().join(',');
+    renderCurrent();
+  }
+
+  function renderCurrent() {
+    const el = document.getElementById('gics-current');
+    el.innerHTML = '';
+    if (selected.size === 0) {
+      el.innerHTML = '<span style="color:var(--muted);font-size:0.85em;">No sub-industries selected</span>';
+      return;
+    }
+    // Find names for selected codes
+    const names = {};
+    DATA.forEach(s => (s.g||[]).forEach(g => (g.i||[]).forEach(i => (i.s||[]).forEach(sub => { if (selected.has(sub.c)) names[sub.c] = sub.n; }))));
+    Array.from(selected).sort().forEach(code => {
+      const tag = document.createElement('span');
+      tag.className = 'gics-tag';
+      tag.innerHTML = '<span>' + (names[code] || code) + '</span> <span class="remove" onclick="gicsRemove(\'' + code + '\')">×</span>';
+      el.appendChild(tag);
+    });
+  }
+
+  // Search
+  document.getElementById('gics-search').oninput = function() {
+    const q = this.value.toLowerCase().trim();
+    if (!q) return;
+    const results = [];
+    DATA.forEach(s => (s.g||[]).forEach(g => (g.i||[]).forEach(i => (i.s||[]).forEach(sub => {
+      if (sub.n.toLowerCase().includes(q) || sub.c.includes(q)) results.push(sub);
+    }))));
+    renderCol(3, results.slice(0, 50), results.length > 0 ? 'Search: ' + q + ' (' + results.length + ')' : 'No results');
+  };
+
+  // Global functions
+  window.gicsSelectAll = function() {
+    const col = document.getElementById('gics-items-3');
+    col.querySelectorAll('.gics-check').forEach(cb => { cb.checked = true; cb.closest('.gics-item').classList.add('selected'); });
+    col.querySelectorAll('.gics-item').forEach(item => {
+      const code = item.querySelector('.gics-code');
+      if (code) selected.add(code.textContent);
+    });
+    syncHidden();
+  };
+  window.gicsClearAll = function() {
+    selected.clear();
+    document.querySelectorAll('.gics-check').forEach(cb => { cb.checked = false; cb.closest('.gics-item').classList.remove('selected'); });
+    syncHidden();
+  };
+  window.gicsRemove = function(code) {
+    selected.delete(code);
+    document.querySelectorAll('.gics-item').forEach(item => {
+      const codeEl = item.querySelector('.gics-code');
+      if (codeEl && codeEl.textContent === code) {
+        const cb = item.querySelector('.gics-check');
+        if (cb) { cb.checked = false; item.classList.remove('selected'); }
+      }
+    });
+    syncHidden();
+  };
+
+  // Init: render sectors in column 0
+  renderCol(0, DATA, 'Sectors');
+  renderCurrent();
+})();
+</script>
+
 </html>
 """
 
@@ -1066,12 +1292,30 @@ def _is_run_alive(request: Request) -> bool:
     return False
 
 
+def _read_run_status() -> str | None:
+    """Read the current pipeline stage from data/.run_status.json."""
+    status_file = Path(_DEFAULT_DB_PATH).parent / ".run_status.json"
+    if not status_file.exists():
+        return None
+    try:
+        import json
+        data = json.loads(status_file.read_text(encoding="utf-8"))
+        stage = data.get("stage")
+        # Auto-clear if finished more than 5 minutes ago
+        finished_at = data.get("finished_at")
+        if finished_at:
+            return None
+        return stage
+    except (json.JSONDecodeError, OSError):
+        return None
+
 def _render_index(
     jobs: list[dict],
     *,
     active_page: str = "jobs",
     is_running: bool = False,
     jobs_total: int = 0,
+    current_status: str | None = None,
 ) -> HTMLResponse:
     """Render the index page using the inlined template."""
     from jinja2 import BaseLoader, Environment
@@ -1083,6 +1327,7 @@ def _render_index(
         format_dt=_format_datetime,
         page_style=_PAGE_STYLE,
         sidebar=_render_sidebar(active_page, is_running, jobs_total),
+        current_status=current_status,
     )
     return HTMLResponse(html)
 
@@ -1137,6 +1382,7 @@ def _render_dashboard(
     active_page: str = "dashboard",
     is_running: bool = False,
     jobs_total: int = 0,
+    run_stage: str | None = None,
 ) -> HTMLResponse:
     from jinja2 import BaseLoader, Environment
 
@@ -1149,6 +1395,7 @@ def _render_dashboard(
         _calc_duration=_calc_duration,
         error=last_run.get("error") if last_run else None,
         is_running=is_running,
+        run_stage=run_stage,
         page_style=_PAGE_STYLE,
         sidebar=_render_sidebar(active_page, is_running, jobs_total),
     )

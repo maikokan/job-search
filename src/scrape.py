@@ -2,14 +2,20 @@
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List
 
 from jobspy import Site, scrape_jobs
 
 logger = logging.getLogger(__name__)
 
 
-def resolve_sites(site_names: List[str]) -> List[Site]:
+def _normalize_whitespace(text: str | None) -> str | None:
+    """Collapse 2+ consecutive blank lines into one. Strips leading/trailing whitespace."""
+    if not text:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def resolve_sites(site_names: list[str]) -> list[Site]:
     """Convert string names to JobSpy Site enums."""
     sites = []
     for name in site_names:
@@ -20,7 +26,7 @@ def resolve_sites(site_names: List[str]) -> List[Site]:
     return sites or [Site.LINKEDIN]
 
 
-def search_single(query: str, location: str, config: dict) -> List[Dict]:
+def search_single(query: str, location: str, config: dict) -> list[dict]:
     """Run one JobSpy search. Returns list of job dicts."""
     scrapers = config.get('scrapers', {})
     search = config.get('search', {})
@@ -58,7 +64,7 @@ def search_single(query: str, location: str, config: dict) -> List[Dict]:
                 'url': row.get('job_url', ''),
                 'job_type': row.get('job_type'),
                 'is_remote': bool(row.get('is_remote', False)),
-                'description': row.get('description'),
+                'description': _normalize_whitespace(row.get('description')),
             })
         return jobs
 
@@ -67,7 +73,7 @@ def search_single(query: str, location: str, config: dict) -> List[Dict]:
         return []
 
 
-def search_all(terms: List[str], locations: List[str], config: dict) -> List[Dict]:
+def search_all(terms: list[str], locations: list[str], config: dict) -> list[dict]:
     """Search all terms × locations in parallel. Returns all jobs."""
     tasks = [(term, loc) for loc in locations for term in terms]
     all_jobs = []
@@ -87,7 +93,7 @@ def search_all(terms: List[str], locations: List[str], config: dict) -> List[Dic
     return all_jobs
 
 
-def filter_by_reject_words(jobs: List[Dict], reject_words: list) -> tuple[List[Dict], List[Dict]]:
+def filter_by_reject_words(jobs: list[dict], reject_words: list) -> tuple[list[dict], list[dict]]:
     """Split jobs into kept and rejected based on title reject words."""
     if not reject_words:
         return jobs, []
@@ -108,7 +114,7 @@ def filter_by_reject_words(jobs: List[Dict], reject_words: list) -> tuple[List[D
     return kept, rejected
 
 
-def filter_location(jobs: List[Dict]) -> tuple[List[Dict], List[Dict]]:
+def filter_location(jobs: list[dict]) -> tuple[list[dict], list[dict]]:
     """Filter jobs by location. Reject Guangdong (appears in HK searches)."""
     passed, rejected = [], []
     for j in jobs:
