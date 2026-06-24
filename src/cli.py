@@ -22,10 +22,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 import yaml
+from dotenv import load_dotenv
 
 from src.config import validate_config
 from src.db import apply_v2_migrations, setup_database
+from src.observability import RunTracker
 from src.pipeline import Pipeline
+
+# Load .env from the project root so api_key_env references resolve before
+# config validation. Idempotent and safe to call at import time — already
+# exported vars take precedence (override=False is the default).
+load_dotenv(Path(__file__).parent.parent / ".env")
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +95,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         dry_run=getattr(args, "dry_run", False),
         backfill=getattr(args, "backfill", False),
     )
-    pipeline.run()
+    # Wrap the pipeline in RunTracker so each run records to the `runs` table
+    # and any exception shows up in the dashboard. RunTracker.__exit__ writes
+    # the error row automatically; we just log and return non-zero.
+    db_path = _default_db_path()
+    try:
+        with RunTracker(db_path):
+            pipeline.run()
+    except Exception as e:
+        logger.error(f"Pipeline failed: {e}")
+        return 1
     return 0
 
 

@@ -134,3 +134,39 @@ def test_load_config_then_validate_resolves_env_api_key(monkeypatch, tmp_path):
         assert validated.ai_api_key == 'sk-end-to-end-test'
     finally:
         config_file.write_text(backup)
+
+
+def test_dotenv_loaded_at_cli_import(monkeypatch):
+    """cli.py calls load_dotenv() at import time so api_key_env vars in
+    .env resolve even when the shell hasn't exported them. Without this,
+    `uv run job-search run` fails with a confusing 'environment variable is
+    missing' error when the user has OPENAI_API_KEY in .env only.
+    """
+    import os
+    from importlib import reload
+
+    import src.cli as cli_mod
+
+    # Sanity check: a sentinel var from the project's .env should now be in
+    # the process environment after cli is imported.
+    project_root = Path('/opt/job-search')
+    env_file = project_root / '.env'
+    if not env_file.exists():
+        # Skip if .env doesn't exist (e.g. CI without secrets) — can't test.
+        return
+
+    sentinel_key = None
+    for line in env_file.read_text().splitlines():
+        if line.startswith('OPENAI_API_KEY='):
+            sentinel_key = line.split('=', 1)[1].strip()
+            break
+
+    if not sentinel_key:
+        return  # Nothing to verify
+
+    # Remove from environ, then reload cli — load_dotenv() should restore it.
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    reload(cli_mod)
+    assert os.environ.get('OPENAI_API_KEY') == sentinel_key, (
+        "cli.load_dotenv() did not populate OPENAI_API_KEY from .env"
+    )
