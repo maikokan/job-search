@@ -20,12 +20,17 @@ filter/search. Per Q&A: no SPA framework, pragmatic polish.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import signal
 import sqlite3
+import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from src.db import setup_database
 from src.observability import check_consecutive_failures
@@ -779,12 +784,22 @@ def _query_jobs_total(db_path: str) -> int:
         conn.close()
 
 
-def _is_run_running(request: Request) -> bool:
-    """Return True if a manual pipeline run is currently in flight."""
+def _is_run_alive(request: Request) -> bool:
+    """Return True if a manual pipeline run is currently in flight.
+
+    Reads `app.state.run_process` (a `subprocess.Popen | None`) and checks
+    whether the process has not yet exited. Auto-clears stale handles.
+    """
     proc = getattr(request.app.state, "run_process", None)
     if proc is None:
         return False
-    return proc.poll() is None
+    if proc.poll() is None:
+        return True
+    # Process exited but we never cleared state — clear it now so the
+    # sidebar flips back to "Idle" on the next render.
+    request.app.state.run_process = None
+    request.app.state.run_started_at = None
+    return False
 
 
 def _render_index(
@@ -938,7 +953,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return _render_index(
             jobs,
             active_page="jobs",
-            is_running=_is_run_running(request),
+            is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
         )
 
@@ -949,7 +964,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return _render_index(
             jobs,
             active_page="jobs",
-            is_running=_is_run_running(request),
+            is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
         )
 
@@ -964,7 +979,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             job,
             verdicts,
             active_page="jobs",
-            is_running=_is_run_running(request),
+            is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
         )
 
@@ -990,7 +1005,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return _render_runs(
             runs,
             active_page="runs",
-            is_running=_is_run_running(request),
+            is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
         )
 
@@ -1003,7 +1018,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             last,
             recent,
             active_page="dashboard",
-            is_running=_is_run_running(request),
+            is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
         )
 
@@ -1014,7 +1029,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             config_content=_read_config_yaml(),
             profile_content=_read_profile_yaml(),
             active_page="settings",
-            is_running=_is_run_running(request),
+            is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
         )
 
@@ -1030,7 +1045,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 saved_ok=saved_ok,
                 saved_err=saved_err,
                 active_page="settings",
-                is_running=_is_run_running(request),
+                is_running=_is_run_alive(request),
                 jobs_total=_query_jobs_total(db),
             )
 
@@ -1055,6 +1070,78 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return _render(saved_ok="profile.yaml saved successfully.")
 
         return _render(saved_err="Unknown section: must be 'config' or 'profile'.")
+
+    # --- Manual run / stop (W11 T3) ---
+
+    @app.post("/run", response_model=None)
+    def manual_run(request: Request):
+        """Spawn a manual `jobsearch run` subprocess.
+
+        Returns 303 redirect to /ui on success, or 409 if a run is already
+        in flight. The process runs detached (start_new_session=True) so
+        /run/stop can terminate the whole process group via killpg.
+        """
+        if _is_run_alive(request):
+            return JSONResponse(
+                {"error": "Pipeline already running"},
+                status_code=409,
+            )
+        try:
+            proc = subprocess.Popen(
+                ["uv", "run", "job-search", "run"],
+                cwd=str(_PROJECT_ROOT),
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as e:
+            return JSONResponse(
+                {"error": f"Failed to spawn run: {e}"},
+                status_code=500,
+            )
+        request.app.state.run_process = proc
+        request.app.state.run_started_at = datetime.now()
+        return RedirectResponse(url="/ui", status_code=303)
+
+    @app.post("/run/stop", response_model=None)
+    def manual_stop(request: Request):
+        """Terminate the running pipeline subprocess.
+
+        Returns 303 redirect to /ui on success, or 404 if no run is alive.
+        Sends SIGTERM to the process group; if it doesn't exit within 5s,
+        escalates to SIGKILL.
+        """
+        proc = getattr(request.app.state, "run_process", None)
+        if proc is None or proc.poll() is not None:
+            # Clear stale state if any
+            request.app.state.run_process = None
+            request.app.state.run_started_at = None
+            return JSONResponse(
+                {"error": "No pipeline run is currently active"},
+                status_code=404,
+            )
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError):
+            pgid = None
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+        request.app.state.run_process = None
+        request.app.state.run_started_at = None
+        return RedirectResponse(url="/ui", status_code=303)
 
     # --- JSON API routes ---
 
