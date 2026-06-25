@@ -116,7 +116,15 @@ Thumbs.db
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/*.db.bak
+data/.last_unknowns_digest.json
+data/.run_status.json
 logs/*.log
+
+# Stray files (e.g. ":memory:" accidentally created by sqlite3)
+:memory:
+*.bak
+*.bak.pre-fix
 
 # Local config overrides
 config/local.yaml
