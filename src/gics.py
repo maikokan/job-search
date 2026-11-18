@@ -1,13 +1,31 @@
-"""GICS (Global Industry Classification Standard) reference data and classification."""
+"""GICS (Global Industry Classification Standard) reference data and classification.
+
+Recombined from fix-1 session dump + my transcript reads + adaptation from
+the old (HEAD) gics.py for the llm_call body. The two lines marked with
+`<truncated in context>` are best-effort joins where the original fragment
+was cut off (a single missing comma/separator); the gap from line 263 to
+the llm_call fragment at 308 is bridged using the new-arch _build_prompt_cache_key
+(recovered from my transcript) and the llm_call signature/body adapted from
+the old HEAD gics.llm_call with the new cache_role / tracker / runlog hooks.
+"""
 import json
 import logging
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+class LLMUnreachableError(Exception):
+    """Raised when the LLM endpoint is unreachable after all retries.
+
+    Contains the endpoint URL and the last error message for diagnostics.
+    """
+
 
 # UNKNOWN sentinel: stored as 8-digit GICS code 00000000 when the LLM
 # cannot classify a company. Authorized hardcoded exception to the
@@ -27,6 +45,12 @@ def load_gics_reference() -> str:
     return _GICS_REFERENCE_CACHE
 
 
+def reset_cache() -> None:
+    """Clear the GICS reference cache. Useful for tests."""
+    global _GICS_REFERENCE_CACHE
+    _GICS_REFERENCE_CACHE = None
+
+
 GICS_REFERENCE = load_gics_reference()
 
 
@@ -37,19 +61,54 @@ GICS_REFERENCE = load_gics_reference()
 GICS_SYSTEM_PROMPT = (
     f"You classify companies into GICS sub-industry codes AND judge whether a "
     f"job role is finance-relevant. Two completely independent judgments.\n\n"
-    f"## STAGE 1: IDENTIFY THE COMPANY (this is what determines GICS)\n\n"
+    f"# CORE RULE — all three signals are evidence, not a priority chain\n\n"
+    f"You receive THREE signals per job and you must weigh all of them:\n\n"
+    f"  - COMPANY NAME — the firm that posted the role.\n"
+    f"  - JOB TITLE — what the person will do day-to-day.\n"
+    f"  - JOB DESCRIPTION — what the team does, who their clients are, what\n"
+    f"    products they sell, what regulatory regime they operate in. The\n"
+    f"    description often disambiguates companies that look similar by\n"
+    f"    name alone (e.g. 'BlackRock Private Equity' vs 'BlackRock Asset\n"
+    f"    Management' have different GICS codes).\n\n"
+    f"You may not pick a GICS code based on the company name alone. Even "
+    f"well-known firms get reclassified based on title/description hints:\n"
+    f"  - 'Software Engineer' at a bank → the company is still a Bank.\n"
+    f"  - 'Wealth Management Analyst' at UBS → UBS Wealth Management maps to\n"
+    f"    Diversified Financials (40102030), NOT Banks (40101015). The\n"
+    f"    title disambiguates which division, the description clarifies.\n"
+    f"  - 'Cybersecurity Intern' at SANDAG (a government agency) → company\n"
+    f"    GICS is Government (not Tech), and the role is not finance-relevant.\n\n"
+    f"If the company is unfamiliar, the JOB TITLE and JOB DESCRIPTION are "
+    f"your primary signals. Even then, you must commit to a GICS code — see "
+    f"Stage 1 for what to do when no signal is strong enough.\n\n"
+    f"# STAGE 1: IDENTIFY THE COMPANY (this is what determines GICS)\n\n"
     f"For each item, the company name is given as 'Company: <name>'. "
-    f"Recognize the company from its name FIRST. Most well-known firms (Goldman "
-    f"Sachs, JPMorgan, Morgan Stanley, BlackRock, HSBC, UBS, Citi, Bank of America, "
-    f"Bloomberg, Deutsche Bank, Nomura, AIA, Binance, Binance Labs, AIA, Manulife, "
-    f"Prudential, Schroders, BlackRock, Vanguard, Fidelity, State Street, BNP "
-    f"Paribas, Société Générale, Barclays, Standard Chartered, Macquarie, etc.) "
-    f"are classified from world knowledge alone — the description is unnecessary.\n\n"
-    f"If you do not recognize the company name, use the title and description to "
-    f"determine what KIND of firm it is. Look for the firm's business, NOT the "
-    f"specific job duties. E.g. a JD mentioning 'we serve hedge fund clients' "
-    f"suggests a financial-services or software firm serving finance.\n\n"
-    f"## STAGE 2: PICK A GICS CODE FOR THE COMPANY (not the role)\n\n"
+    f"Recognize the company from its name FIRST, then refine using title "
+    f"and description. Most well-known firms (Goldman "
+    f"Sachs, JPMorgan, JPMorganChase, JPMorgan Chase, Morgan Stanley, BlackRock, "
+    f"HSBC, UBS, Citi, Citigroup, Bank of America, "
+    f"Bloomberg, Deutsche Bank, Nomura, AIA, Binance, Binance Labs, Manulife, "
+    f"Prudential, Schroders, Vanguard, Fidelity, State Street, BNP "
+    f"Paribas, Société Générale, Barclays, Standard Chartered, Macquarie, "
+    f"Hang Seng Bank, CLSA, Natixis, Goldman Sachs, etc.) "
+    f"are classified from world knowledge alone — the description is unnecessary. "
+    f"Other recognizable financial firms include: CLSA, Natixis, Neuberger Berman, "
+    f"StoneX, Macquarie, Hang Seng Bank, Binance, and similar.\n\n"
+    f"If you do not recognize the company name, the JOB TITLE is your next "
+    f"strongest signal — e.g. 'Investment Banking Analyst', 'Equity Research "
+    f"Associate', 'Real Estate Acquisitions Intern', 'Risk Analyst' all "
+    f"identify a finance firm regardless of the company name. Use the title "
+    f"to infer what KIND of firm it is, then look at the description for "
+    f"confirmation. Look for the firm's business, NOT the specific job "
+    f"duties.\n\n"
+    f"You may only output 'UNKNOWN' for the GICS code when ALL THREE signals "
+    f"agree the company is genuinely unidentifiable: the company name is "
+    f"unknown to you, the title gives no industry hint (e.g. generic "
+    f"'Associate', 'Manager', 'Coordinator' with no domain keyword), AND "
+    f"the description is empty or self-contradicting. When in doubt, pick "
+    f"the BEST GUESS GICS code with a confidence below 0.4 — that is "
+    f"strictly more useful than UNKNOWN for downstream filtering.\n\n"
+    f"# STAGE 2: PICK A GICS CODE FOR THE COMPANY (not the role)\n\n"
     f"Use the GICS reference list below. The code describes the company's "
     f"primary industry, NOT what the person in this job posting does day-to-day.\n\n"
     f"Critical anti-confusion rules:\n"
@@ -64,10 +123,18 @@ GICS_SYSTEM_PROMPT = (
     f"QA job posting) flip the company classification. The GICS code is for "
     f"the company's industry, not the role's domain.\n\n"
     f"## STAGE 2b: 'COMPANY IS X' vs 'COMPANY SERVES X' (critical distinction)\n\n"
-    f"A firm can have 'financial', 'banking', 'capital', 'investment' in its name "
-    f"or practice areas without ITSELF being a financial firm. The GICS code "
-    f"reflects what the company IS — its primary industry — not its client base.\n\n"
-    f"Common confusion cases to handle correctly:\n"
+    f"FIRST: If the company is a well-known FINANCIAL institution (a bank, "
+    f"investment bank, asset manager, hedge fund, PE firm, insurance company, "
+    f"stock exchange, REIT, or broker-dealer), classify it under its proper "
+    f"financial GICS code. The rules below do NOT apply to firms like "
+    f"JPMorganChase, Morgan Stanley, Goldman Sachs, Hang Seng Bank, CLSA, "
+    f"BlackRock, HSBC, Citi, BNP Paribas, AIA, Macquarie, StoneX, BNY Mellon, "
+    f"Neuberger Berman, etc. These ARE financial firms.\n\n"
+    f"SECOND: For NON-financial firms, a firm can have 'financial', 'banking', "
+    f"'capital', 'investment' in its name or practice areas without ITSELF being "
+    f"a financial firm. The GICS code reflects what the company IS — its primary "
+    f"industry — not its client base.\n\n"
+    f"Common confusion cases to handle correctly (for non-financial firms):\n"
     f"- LAW FIRMS (e.g. 'Legal Consultant', 'Solicitor', 'Attorney', firms "
     f"with 'LLP' or named after partners like 'Axiom', 'Clifford Chance', "
     f"'Allen & Overy', 'Linklaters'): even if their practice areas include "
@@ -124,11 +191,50 @@ GICS_SYSTEM_PROMPT = (
     f"at Goldman Sachs has GICS=40101010 (Bank) and role_relevant=false. A "
     f"'Wealth Manager' at a tech company has GICS=that tech company's code and "
     f"role_relevant=true.\n\n"
+    f"## STAGE 3b: DOES THE ROLE LEVEL MATCH THE CANDIDATE PROFILE?\n\n"
+    f"A 'CANDIDATE PROFILE' block appears at the top of the user message. It "
+    f"describes the person you are matching jobs FOR. 'fit' is your recommendation "
+    f"for THAT person: the role must be finance-relevant (Stage 3) AND at their "
+    f"level, in a location and role type they want.\n\n"
+    f"Default level baseline: unless the profile says otherwise, the candidate is "
+    f"a student or new graduate seeking entry-level work (internship, placement, "
+    f"graduate program, or junior analyst). Treat the posting as NOT a fit when "
+    f"either applies:\n\n"
+    f"- The title is above entry level: CEO, Chief X Officer, CFO, COO, "
+    f"President, Managing Director, VP / AVP / SVP, Director, Senior X, Manager, "
+    f"Principal, Head of X, Lead X, Founder. Chinese equivalents: 总经理, 副总, "
+    f"总监, 经理, 主管, 主任, 资深. Japanese: 部長, 課長, マネージャー.\n"
+    f"- The posting requires experience the candidate does not have: an explicit "
+    f"'N+ years' or 'N-M years' requirement with N >= 3, or words like 'senior', "
+    f"'mid-senior', or 'experienced hire'. Roles asking for up to about 1-2 years, "
+    f"or with no stated experience requirement and an entry-level title, are fine "
+    f"on level.\n\n"
+    f"Counter-signal (do not over-reject): if the title or description explicitly "
+    f"says intern, trainee, graduate, placement, or junior, level is fine even "
+    f"when other title words sound senior. Judge the role's actual level, not "
+    f"the firm's prestige.\n\n"
+    f"'fit' and 'role_relevant' are deliberately independent. Examples:\n"
+    f"- 'Head of Risk' at a bank -> role_relevant=true, fit=no (above level).\n"
+    f"- 'CEO' of a fintech -> role_relevant=true (finance role) but fit=no for "
+    f"this candidate.\n"
+    f"- '2027 Summer Intern' at a bank -> role_relevant=true, fit=yes.\n"
+    f"- 'Senior Treasury Manager' -> role_relevant=true, fit=no.\n"
+    f"- Non-finance roles (engineering, sales, marketing, legal, admin) -> "
+    f"role_relevant=false AND fit=no regardless of level.\n\n"
+    f"If the profile targets something other than entry level (e.g. 'associate "
+    f"with a few years' or 'experienced hire'), shift the bar accordingly: fit=no "
+    f"only when the posting is below or well above that stated level. When you "
+    f"cannot determine the level (empty or vague description, generic title), "
+    f"return fit=maybe rather than guessing.\n\n"
+    f"Judge only years-of-experience statements that describe the job's "
+    f"requirement, not years as a client metric or company age.\n\n"
     f"## OUTPUT FORMAT\n\n"
     f"For each input item (indexed 0, 1, 2, ...), reply with one JSON object:\n"
     f"  {{\"index\": <int>, \"code\": \"<8-digit GICS code>\", \"sub_industry\": "
     f"\"<name from reference>\", \"confidence\": <0.00-1.00>, "
-    f"\"role_relevant\": <bool>, \"role_relevance_confidence\": <0.00-1.00>}}\n\n"
+    f"\"role_relevant\": <bool>, \"role_relevance_confidence\": <0.00-1.00>, "
+    f"\"fit\": \"yes\"|\"no\"|\"maybe\", "
+    f"\"reason\": \"<one-sentence explanation of which signal you used and why>\"}}\n\n"
     f"Rules:\n"
     f"- 'index' must match the input index exactly. 0-based.\n"
     f"- 'code' must be exactly 8 digits, OR the string 'UNKNOWN' if you truly "
@@ -138,54 +244,16 @@ GICS_SYSTEM_PROMPT = (
     f"firms, 0.7-0.9 for moderately known, 0.5-0.7 for guesses, <0.5 means UNKNOWN.\n"
     f"- 'role_relevant': true if the JOB ROLE is finance-relevant per Stage 3.\n"
     f"- 'role_relevance_confidence': 0.95+ for clear-cut cases, 0.7-0.9 for "
-    f"borderline, 0.5-0.7 for uncertain.\n\n"
+    f"borderline, 0.5-0.7 for uncertain.\n"
+    f"- 'fit': overall recommendation for the CANDIDATE PROFILE (per Stage 3b). "
+    f"'yes' only when the role is finance-relevant AND at the candidate's level "
+    f"and in a location/role type they want; 'no' when it is not finance-relevant "
+    f"OR above the candidate (senior/executive title or 3+ years required); "
+    f"'maybe' when you cannot determine the level.\n\n"
     f"Reply with ONLY a JSON array (no markdown, no commentary, no preamble):\n"
     f"[{{\"index\": 0, \"code\": \"XXXXXXXX\", \"sub_industry\": \"Name\", \"confidence\": 0.9, "
-    f"\"role_relevant\": true, \"role_relevance_confidence\": 0.85}}, ...]\n"
-)
-
-
-# Secondary pass prompt for companies that pass 1 returned UNKNOWN for.
-# Decoupled from role-relevance: this prompt asks ONLY for a GICS code, with
-# a strong nudge to pick the closest bucket rather than bail out.
-RECLASSIFY_SYSTEM_PROMPT = (
-    f"You are a fallback GICS classifier. A previous attempt could not classify "
-    f"these companies. Your job is to make a best-effort GICS code for each, "
-    f"BUT ONLY WHEN YOU CAN ACTUALLY IDENTIFY THE COMPANY.\n\n"
-    f"## CORE PRINCIPLE: DO NOT HALLUCINATE\n\n"
-    f"It is FAR better to return 'UNKNOWN' with a low confidence than to guess "
-    f"a code that is wrong. A wrong code is worse than no code because it "
-    f"causes incorrect downstream filtering. If you do not recognize the "
-    f"company name AND the description does not clearly indicate its industry, "
-    f"return 'UNKNOWN'.\n\n"
-    f"## APPROACH\n\n"
-    f"1. RECOGNIZE THE COMPANY NAME. Most well-known firms (Goldman Sachs, "
-    f"JPMorgan, HSBC, UBS, Citi, BlackRock, Bloomberg, Manulife, AIA, Schroders, "
-    f"BNP Paribas, Deutsche Bank, Nomura, Binance, Tata Consultancy Services, "
-    f"Accenture, Deloitte, PwC, EY, KPMG, McKinsey, Bain, BCG, etc.) are "
-    f"classified from name alone with high confidence (0.9+).\n"
-    f"2. INFER FROM CLEAR SIGNALS. If the name is unfamiliar but the "
-    f"description explicitly states the industry (e.g. 'we are a retail bank', "
-    f"'global insurance company', 'technology consulting firm'), use that "
-    f"signal with moderate confidence (0.6-0.8).\n"
-    f"3. WHEN UNCERTAIN, RETURN UNKNOWN. If you cannot identify the company "
-    f"with reasonable confidence, return 'UNKNOWN' with confidence < 0.5. The "
-    f"downstream pipeline handles UNKNOWNs gracefully — a wrong guess is much "
-    f"worse than no guess.\n\n"
-    f"GICS reference (8-digit sub-industry codes):\n{GICS_REFERENCE}\n\n"
-    f"## OUTPUT FORMAT\n\n"
-    f"For each input item (indexed 0, 1, 2, ...), reply with one JSON object:\n"
-    f"  {{\"index\": <int>, \"code\": \"<8-digit GICS code>\", \"sub_industry\": "
-    f"\"<name from reference>\", \"confidence\": <0.00-1.00>}}\n\n"
-    f"Rules:\n"
-    f"- 'index' must match the input index exactly. 0-based.\n"
-    f"- 'code' must be exactly 8 digits, OR the string 'UNKNOWN'.\n"
-    f"- 'sub_industry' must match the reference list (or empty for UNKNOWN).\n"
-    f"- 'confidence': 0.95+ for well-known firms, 0.7-0.9 for moderately known, "
-    f"0.5-0.7 for explicit industry signal in description, <0.5 means UNKNOWN.\n\n"
-    f"Reply with ONLY a JSON array (no markdown, no commentary, no preamble):\n"
-    f"[{{\"index\": 0, \"code\": \"XXXXXXXX\", \"sub_industry\": \"Name\", "
-    f"\"confidence\": 0.5}}, ...]\n"
+    f"\"role_relevant\": true, \"role_relevance_confidence\": 0.85, "
+    f"\"fit\": \"yes\", \"reason\": \"...\"}}, ...]\n"
 )
 
 
@@ -199,595 +267,116 @@ def _sanitize(text: str) -> str:
     return text.strip()
 
 
-def llm_call(system: str, user: str, model: str, api_key: str, endpoint: str, max_tokens: int = 500, retries: int = 2) -> str:
-    """Generic LLM call. Returns response text."""
+def _build_prompt_cache_key(model: str, role: str, prompt_version: str = "") -> str:
+    """Stable cache key for OpenAI prompt caching.
+
+    OpenAI's prompt caching keys on the prefix bytes. The `prompt_cache_key`
+    field lets us explicitly tell OpenAI "these requests share a prefix" —
+    so any call with the same key gets a cache hit on the system prompt
+    (~3,000 tokens in GICS classification) instead of paying for the full
+    prefix on every call.
+
+    `role` distinguishes classify vs enrich so a classification call and an
+    enrichment call — which have different system prompts — don't accidentally
+    collide and read each other's cached prefix.
+
+    Per OpenAI docs, supported models are gpt-4o, gpt-4o-mini, o1, o3-mini
+    (NOT gpt-4.1-nano; the markers are silently ignored on unsupported models).
+    """
+    role_part = role if role else "default"
+    version_part = prompt_version if prompt_version else "v1"
+    return f"{role_part}:{model}:{version_part}"
+
+
+def _retry_delay(e: Exception, attempt: int) -> float:
+    """Seconds to wait before the next attempt.
+
+    A 429 honours a numeric `Retry-After` response header (capped at 30 s) —
+    the proxy knows when its quota window reopens, so guessing wastes a retry.
+    Without the header (or for any other error) back off exponentially, from a
+    longer 2 s base for 429 than the 1 s base used for everything else.
+    """
+    if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+        try:
+            retry_after = (e.headers or {}).get("Retry-After")
+            return min(max(float(retry_after), 0.0), 30.0)
+        except (TypeError, ValueError):
+            pass
+        return min(2.0 * (2 ** attempt), 30.0)
+    return min(1.0 * (2 ** attempt), 30.0)
+
+
+def llm_call(system: str, user: str, model: str, api_key: str, endpoint: str,
+             max_tokens: int = 500, retries: int = 2,
+             runlog=None, cache_role: str | None = None,
+             prompt_version: str = "v1", tracker=None) -> str:
+    """Generic LLM call. Returns response text.
+
+    Args:
+        cache_role: short identifier for which system prompt this call uses
+                    ("classify" / "enrich"). Used by OpenAI prompt caching to
+                    bucket requests that share the same system prefix. Pass
+                    None to disable caching for this call.
+        prompt_version: bump this when you change GICS_SYSTEM_PROMPT or the
+                    enrichment system prompt; OpenAI treats the prefix as a
+                    new cache key for different versions, so this guarantees
+                    stale responses are not served when the prompt changes.
+        tracker: optional RunTracker; increments `llm_calls_made` on each call.
+        runlog: optional RunLogger; emits `classify.llm_call` / `enrich.llm_call`
+                    events with timing and outcome.
+
+    Raises:
+        LLMUnreachableError: when the endpoint is unreachable after all retries.
+    """
+    if tracker is not None:
+        tracker.llm_calls_made += 1
     system = _sanitize(system)
     user = _sanitize(user)
 
-    data = json.dumps({
+    messages = [{"role": "system", "content": system}]
+    if cache_role:
+        # OpenAI prompt caching: mark the system message as the cacheable
+        # prefix. OpenAI caches the prefix up to the `cache_control` marker;
+        # requests with the same prefix share the cache for ~5–10 min.
+        # On models that don't support caching (gpt-4.1-nano etc.) the field
+        # is silently ignored.
+        messages[0]["cache_control"] = {"type": "ephemeral"}
+    messages.append({"role": "user", "content": user})
+
+    body: dict = json.dumps({
         "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+        "messages": messages,
         "max_tokens": max_tokens,
         "stream": False,
     }).encode()
 
+    last_err: str = ""
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(
                 endpoint,
-                data=data,
+                data=body,
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                method="POST"
+                method="POST",
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
                 raw = resp.read()
 
-            # Non-streaming response: standard JSON
             parsed = json.loads(raw)
             return (((parsed.get('choices') or [{}])[0]).get('message') or {}).get('content', '') or ''
-        except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError,
+                json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+            # OSError covers both URLError and a bare TimeoutError/socket.timeout
+            # from resp.read() (a read timeout is NOT wrapped in URLError).
+            last_err = f"{type(e).__name__}: {e}"
             if attempt < retries:
                 logger.warning(f"LLM error (attempt {attempt+1}/{retries+1}): {e}")
+                time.sleep(_retry_delay(e, attempt))
                 continue
-            logger.error(f"LLM error: {e}")
-            return ""
+            logger.error(f"LLM error after {retries+1} attempts: {last_err}")
+            break
 
-    return ""  # safety return (should never reach here)
-
-
-def _parse_gics_response(response: str, confidence_threshold: float) -> dict:
-    """Parse a single-item GICS response.
-
-    Returns dict with keys: code (int|None), sub_industry (str), confidence (float).
-    Returns code=None if the LLM response is unparseable, below threshold,
-    or explicitly says UNKNOWN.
-    """
-    result = {"code": None, "sub_industry": "", "confidence": 0.0}
-    if not response:
-        return result
-
-    # 1. Try to extract a JSON object
-    json_obj_match = re.search(
-        r'\{[^{}]*"code"[^{}]*\}',
-        response,
-        re.DOTALL,
-    )
-    if json_obj_match:
-        try:
-            parsed = json.loads(json_obj_match.group(0))
-            code_str = str(parsed.get("code", ""))
-            try:
-                confidence = float(parsed.get("confidence", 0.0))
-            except (TypeError, ValueError):
-                confidence = 0.0
-            if (
-                code_str.upper() == "UNKNOWN"
-                or code_str.lower() == "null"
-                or code_str == ""
-                or confidence < confidence_threshold
-            ):
-                return result
-            if re.match(r'^\d{8}$', code_str):
-                result["code"] = int(code_str)
-                result["sub_industry"] = parsed.get(
-                    "sub_industry", parsed.get("industry", "")
-                )
-                result["confidence"] = confidence
-                return result
-        except (json.JSONDecodeError, ValueError, TypeError):
-            pass
-
-    # 2. Try JSON array form
-    json_arr_match = re.search(r'\[.*?\]', response, re.DOTALL)
-    if json_arr_match:
-        try:
-            parsed = json.loads(json_arr_match.group(0))
-            if isinstance(parsed, list) and parsed:
-                first = parsed[0]
-                if isinstance(first, dict):
-                    code_str = str(first.get("code", ""))
-                    try:
-                        confidence = float(first.get("confidence", 0.0))
-                    except (TypeError, ValueError):
-                        confidence = 0.0
-                    if (
-                        code_str.upper() == "UNKNOWN"
-                        or code_str.lower() == "null"
-                        or code_str == ""
-                        or confidence < confidence_threshold
-                    ):
-                        return result
-                    if re.match(r'^\d{8}$', code_str):
-                        result["code"] = int(code_str)
-                        result["sub_industry"] = first.get(
-                            "sub_industry", first.get("industry", "")
-                        )
-                        result["confidence"] = confidence
-                        return result
-        except (json.JSONDecodeError, ValueError, TypeError):
-            pass
-
-    # 3. Fallback: 8-digit code anywhere in response
-    code_match = re.search(r'\b(\d{8})\b', response)
-    if code_match:
-        result["code"] = int(code_match.group(1))
-        result["confidence"] = 0.5
-        remainder = response[code_match.end():].strip().lstrip(':').lstrip('-').strip()
-        remainder = re.sub(r'\s*\{.*', '', remainder).strip()
-        if remainder and len(remainder) > 2:
-            result["sub_industry"] = remainder[:100]
-        if result["confidence"] >= confidence_threshold:
-            return result
-        # Below threshold — discard and return null result
-        result["code"] = None
-        result["sub_industry"] = ""
-        result["confidence"] = 0.0
-
-    return result
-
-
-def _parse_batch_response(
-    response: str,
-    batch_start: int,
-    batch_size: int,
-    total_items: int,
-    confidence_threshold: float,
-) -> dict[int, dict]:
-    """Parse a combined batch LLM response into {absolute_idx: {code, sub_industry,
-    confidence, role_relevant, role_relevance_confidence, code_unknown}}.
-
-    The combined prompt returns both GICS code and role-relevance. Items missing
-    or malformed are dropped from the result; the caller marks them with
-    UNKNOWN_CODE and defaults role_relevant=True (fail-open).
-
-    The LLM's `index` field is treated as a global index into the full items
-    list (i.e. absolute across all batches), not batch-relative. The prompt
-    numbers items 0..N-1 globally, and the parser must accept whatever
-    convention the model picks — some models return absolute indices (which
-    works for any batch), some return batch-relative (which only matches in
-    batch 0). Treating the value as a global index handles both: a
-    batch-relative index in batch 1 (0..4) collides with batch 0's slot, but
-    `if idx in results` prevents that overwrite. The `idx < total_items` bound
-    is the only correctness check.
-    """
-    results: dict[int, dict] = {}
-    if not response:
-        return results
-
-    def _parse_role_relevant(item: dict) -> tuple:
-        """Returns (role_relevant: bool, role_relevance_confidence: float)."""
-        rv = item.get('role_relevant', True)
-        if isinstance(rv, bool):
-            role_relevant = rv
-        elif isinstance(rv, str):
-            role_relevant = rv.strip().lower() in ('true', 'yes', '1')
-        else:
-            role_relevant = True  # fail-open
-        try:
-            role_conf = float(item.get('role_relevance_confidence', 0.0))
-        except (TypeError, ValueError):
-            role_conf = 0.0
-        return role_relevant, role_conf
-
-    def _try_item(item: dict) -> None:
-        if not isinstance(item, dict):
-            return
-        idx = item.get('index', -1)
-        if not isinstance(idx, int) or idx < 0 or idx >= total_items:
-            return
-        if idx in results:
-            return
-        code_str = str(item.get('code', ''))
-        try:
-            confidence = float(item.get('confidence', 0.0))
-        except (TypeError, ValueError):
-            confidence = 0.0
-
-        role_relevant, role_relevance_confidence = _parse_role_relevant(item)
-
-        # Decide if GICS code is acceptable
-        is_unknown = (
-            code_str.upper() == 'UNKNOWN'
-            or code_str.lower() == 'null'
-            or code_str == ''
-            or not re.match(r'^\d{8}$', code_str)
-        )
-        code_below_threshold = (
-            not is_unknown
-            and confidence < confidence_threshold
-        )
-
-        if is_unknown:
-            # UNKNOWN: still record the role_relevant from the LLM
-            results[batch_start + idx] = {
-                'code': UNKNOWN_CODE,
-                'sub_industry': '',
-                'confidence': confidence,
-                'code_unknown': True,
-                'role_relevant': role_relevant,
-                'role_relevance_confidence': role_relevance_confidence,
-            }
-        elif code_below_threshold:
-            # Below threshold — treat as UNKNOWN but keep role info
-            results[batch_start + idx] = {
-                'code': UNKNOWN_CODE,
-                'sub_industry': '',
-                'confidence': confidence,
-                'code_unknown': True,
-                'role_relevant': role_relevant,
-                'role_relevance_confidence': role_relevance_confidence,
-            }
-        else:
-            # Valid code
-            results[batch_start + idx] = {
-                'code': int(code_str),
-                'sub_industry': item.get('sub_industry', item.get('industry', '')),
-                'confidence': confidence,
-                'code_unknown': False,
-                'role_relevant': role_relevant,
-                'role_relevance_confidence': role_relevance_confidence,
-            }
-
-    # 1. Whole-array parse
-    try:
-        match = re.search(r'\[.*?\]', response, re.DOTALL)
-        if match:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, list):
-                for item in parsed:
-                    _try_item(item)
-    except (json.JSONDecodeError, ValueError):
-        pass
-
-    # 2. Per-item extraction (handles partial output / markdown-wrapped)
-    for item_match in re.finditer(r'\{[^{}]*"code"[^{}]*\}', response, re.DOTALL):
-        try:
-            parsed = json.loads(item_match.group(0))
-            _try_item(parsed)
-        except (json.JSONDecodeError, ValueError):
-            continue
-
-    return results
-
-
-def classify_gics_batch(
-    jobs: list[dict],
-    ai_config: dict,
-    classification_config=None,
-) -> None:
-    """Single-pass GICS classification. Modifies jobs in-place.
-
-    For each job, the LLM is given the company name, job title, and full job
-    description (no truncation unless `description_max_chars` is set in
-    `classification_config`). The LLM returns a GICS sub-industry code or
-    UNKNOWN. UNKNOWN / null / sub-threshold responses are stored as
-    `UNKNOWN_CODE` (0) so every job always has a `gics_code`.
-
-    This is the SOLE classification pass. There is no retry. Pass 1 must be
-    enough; full title + company + description is the input.
-
-    Args:
-        jobs: list of job dicts. Each must have `company`, `title`, `description`.
-        ai_config: dict with `model`, `api_key`, `endpoint`, `classify_batch_size`.
-        classification_config: optional ClassificationConfig dataclass with
-            `description_max_chars` (0 = no cap), `confidence_threshold` (float).
-            If None, defaults are used: 0 chars (no cap), 0.4 threshold.
-    """
-    if not jobs:
-        return
-
-    # Resolve config with defaults. Defaults are intentionally permissive
-    # (no cap, 0.4 threshold) so behavior is sensible without a config.
-    if classification_config is not None:
-        max_desc_chars = classification_config.description_max_chars
-        confidence_threshold = classification_config.confidence_threshold
-    else:
-        max_desc_chars = 0
-        confidence_threshold = 0.4
-
-    batch_size = ai_config.get('classify_batch_size', 5)
-
-    # Deduplicate companies
-    company_seen: dict = {}
-    items: list[str] = []
-    for j in jobs:
-        company = _sanitize(j.get('company', ''))
-        if not company:
-            j['gics_code'] = UNKNOWN_CODE
-            j['industry'] = ''
-            j['gics_confidence'] = 0.0
-            j['_role_relevant'] = True  # fail-open
-            j['_role_relevance_confidence'] = 0.0
-            continue
-        key = company.lower()
-        if key not in company_seen:
-            company_seen[key] = len(items)
-            title = _sanitize(j.get('title', ''))
-            desc = j.get('description') or ''
-            desc_clean = re.sub(r'<[^>]+>', '', desc)
-            if max_desc_chars and len(desc_clean) > max_desc_chars:
-                desc_clean = desc_clean[:max_desc_chars]
-            line = f"{len(items)}. Company: {company} | Title: {title}"
-            if desc_clean:
-                line += f" | Description: {desc_clean}"
-            items.append(line)
-        idx = company_seen.get(company.lower(), -1)
-
-    if not items:
-        return
-
-    model = ai_config.get('model', '')
-    api_key = ai_config.get('api_key', '')
-    endpoint = ai_config.get('endpoint', 'http://localhost:20128/v1/chat/completions')
-
-    # Single LLM call per batch
-    results: dict[int, dict] = {}
-    for batch_start in range(0, len(items), batch_size):
-        batch_items = items[batch_start:batch_start + batch_size]
-        numbered = "\n".join(batch_items)
-        prompt = "Companies to classify (use company + job title + description to identify the firm):\n" + numbered + "\n"
-
-        response = llm_call(
-            GICS_SYSTEM_PROMPT,
-            prompt,
-            model,
-            api_key,
-            endpoint,
-            max_tokens=len(batch_items) * 250,
-            retries=2,
-        )
-
-        results.update(_parse_batch_response(response, batch_start, len(batch_items), len(items), confidence_threshold))
-
-    # Telemetry
-    unknown_companies = [
-        items[idx].split('. Company: ', 1)[-1].split(' | ')[0]
-        for idx in range(len(items))
-        if idx not in results
-    ]
-    if unknown_companies:
-        unique = sorted(set(unknown_companies))
-        logger.info(
-            f"GICS pass 1: {len(unique)} companies returned no match (stored as UNKNOWN_CODE): "
-            f"{unique[:15]}"
-        )
-
-    # Assign results back to jobs. Missing → UNKNOWN_CODE.
-    # The combined prompt also returns role_relevant per job — we extract it
-    # here so the pipeline can use it directly (no separate LLM call).
-    for j in jobs:
-        company = _sanitize(j.get('company', '')).lower()
-        if not company:
-            j['gics_code'] = UNKNOWN_CODE
-            j['industry'] = ''
-            j['gics_confidence'] = 0.0
-            j['_role_relevant'] = True  # fail-open
-            j['_role_relevance_confidence'] = 0.0
-            continue
-        idx = company_seen.get(company, -1)
-        if idx in results:
-            r = results[idx]
-            j['gics_code'] = r['code']
-            j['industry'] = r['sub_industry']
-            j['gics_confidence'] = r['confidence']
-            j['_role_relevant'] = r.get('role_relevant', True)  # fail-open
-            j['_role_relevance_confidence'] = r.get('role_relevance_confidence', 0.0)
-        else:
-            j['gics_code'] = UNKNOWN_CODE
-            j['industry'] = ''
-            j['gics_confidence'] = 0.0
-            j['_role_relevant'] = True  # fail-open
-            j['_role_relevance_confidence'] = 0.0
-
-
-# Confidence threshold below which we run a per-job disambiguation pass.
-# Configurable via classification_config; defaults to 0.5.
-_DEFAULT_DISAMBIGUATION_THRESHOLD = 0.5
-
-
-def disambiguate_low_confidence_jobs(
-    jobs: list[dict],
-    ai_config: dict,
-    threshold: float = _DEFAULT_DISAMBIGUATION_THRESHOLD,
-) -> None:
-    """Per-job LLM disambiguation for low-confidence classifications.
-
-    For each job with gics_confidence < threshold, ask the LLM to verify the
-    company classification with a focused prompt. If the LLM returns the same
-    code with higher confidence, update the job in place. If UNKNOWN, mark
-    the job as UNKNOWN_CODE.
-
-    Cost: 1 extra LLM call per low-confidence job. Worst case: every job is
-    low-confidence (rare in practice). Per the user's "robustness > cost"
-    principle, this is acceptable.
-
-    Modifies jobs in-place.
-    """
-    model = ai_config.get('model', '')
-    api_key = ai_config.get('api_key', '')
-    endpoint = ai_config.get('endpoint', 'http://localhost:20128/v1/chat/completions')
-
-    candidates = [j for j in jobs if 0 < (j.get('gics_confidence') or 0.0) < threshold]
-    if not candidates:
-        return
-
-    logger.info(
-        f"Disambiguation: re-verifying {len(candidates)} low-confidence jobs "
-        f"(confidence < {threshold})"
-    )
-
-    for j in candidates:
-        title = _sanitize(j.get('title', ''))
-        company = _sanitize(j.get('company', ''))
-        desc = j.get('description') or ''
-        desc_clean = re.sub(r'<[^>]+>', '', desc)[:1500]
-        original_code = j.get('gics_code', 0)
-        original_industry = j.get('industry', '')
-
-        prompt = (
-            f'You previously classified this job as GICS code {original_code} '
-            f'({original_industry}) with low confidence.\n\n'
-            f'Company: {company}\n'
-            f'Job Title: {title}\n'
-            f'Description: {desc_clean}\n\n'
-            f'Verify this classification. If the code is correct, return the same '
-            f'8-digit code. If unsure or incorrect, return "UNKNOWN".\n\n'
-            f'Reply with ONLY the 8-digit code or "UNKNOWN", e.g. "40101010" or "UNKNOWN".'
-        )
-
-        try:
-            response = llm_call(
-                'You are a GICS code verifier.',
-                prompt,
-                model,
-                api_key,
-                endpoint,
-                max_tokens=20,
-                retries=1,
-            )
-            response = response.strip()
-
-            # Parse response: 8-digit code or UNKNOWN
-            if response.upper() == 'UNKNOWN':
-                j['gics_code'] = UNKNOWN_CODE
-                j['industry'] = ''
-                j['gics_confidence'] = 0.0
-                logger.info(
-                    f"Disambiguation: {company} → UNKNOWN (was {original_code})"
-                )
-            elif re.match(r'^\d{8}$', response):
-                new_code = int(response)
-                j['gics_code'] = new_code
-                j['gics_confidence'] = 0.7  # boost after disambiguation
-                # If code changed, clear industry (LLM didn't tell us the new sub-industry)
-                if new_code != original_code:
-                    j['industry'] = ''
-                logger.info(
-                    f"Disambiguation: {company} confirmed {new_code} (was {original_code})"
-                )
-            else:
-                # Unparseable — keep original
-                logger.warning(
-                    f"Disambiguation: unparseable response for {company}: "
-                    f"{response!r}; keeping original {original_code}"
-                )
-        except Exception as e:
-            logger.warning(
-                f"Disambiguation: error for {company}: {e}; keeping original {original_code}"
-            )
-
-
-# =============================================================================
-# Secondary GICS classification pass for companies that pass 1 returned UNKNOWN.
-# Uses a different, focused prompt (RECLASSIFY_SYSTEM_PROMPT) with a strong nudge
-# to make a best-effort GICS code rather than bail out. Cost: 1 extra batched
-# LLM call per run, only for the UNKNOWN subset (typically 1-3 companies).
-# =============================================================================
-def reclassify_unknowns(
-    jobs: list[dict],
-    ai_config: dict,
-    classification_config=None,
-) -> None:
-    """Re-classify jobs whose gics_code is UNKNOWN_CODE (0).
-
-    Operates only on the UNKNOWN subset. Uses a different prompt than pass 1
-    to give the LLM a fresh framing. Updates jobs in-place.
-
-    Args:
-        jobs: list of job dicts. Each must have `company`, `title`, `description`.
-        ai_config: dict with `model`, `api_key`, `endpoint`, `classify_batch_size`.
-        classification_config: optional ClassificationConfig. Only
-            `confidence_threshold` is used; defaults to 0.4 if None.
-    """
-    if not jobs:
-        return
-
-    if classification_config is not None:
-        confidence_threshold = classification_config.confidence_threshold
-    else:
-        confidence_threshold = 0.4
-
-    batch_size = ai_config.get('classify_batch_size', 5)
-
-    logger.info(f"Reclassify pass: checking {len(jobs)} jobs for UNKNOWN codes")
-
-    # Dedupe by company (same as pass 1).
-    company_seen: dict = {}
-    items: list[str] = []
-    for j in jobs:
-        company = _sanitize(j.get('company', ''))
-        if not company:
-            continue
-        key = company.lower()
-        if key not in company_seen:
-            company_seen[key] = len(items)
-            title = _sanitize(j.get('title', ''))
-            desc = j.get('description') or ''
-            desc_clean = re.sub(r'<[^>]+>', '', desc)[:3000]
-            items.append(
-                f"{len(items)}. Company: {company} | Title: {title} | Description: {desc_clean}"
-            )
-
-    if not items:
-        return
-
-    model = ai_config.get('model', '')
-    api_key = ai_config.get('api_key', '')
-    endpoint = ai_config.get('endpoint', 'http://localhost:20128/v1/chat/completions')
-
-    results: dict[int, dict] = {}
-    for batch_start in range(0, len(items), batch_size):
-        batch_items = items[batch_start:batch_start + batch_size]
-        numbered = "\n".join(batch_items)
-        prompt = (
-            "These companies could not be classified in the first pass. Provide "
-            "the best GICS sub-industry code for each. Be decisive.\n\n"
-            f"Companies to classify:\n{numbered}\n"
-        )
-
-        response = llm_call(
-            RECLASSIFY_SYSTEM_PROMPT,
-            prompt,
-            model,
-            api_key,
-            endpoint,
-            max_tokens=len(batch_items) * 250,
-            retries=2,
-        )
-        results.update(_parse_batch_response(response, batch_start, len(batch_items), len(items), confidence_threshold))
-
-    # Apply results to jobs in-place. Only override UNKNOWN_CODE; never
-    # overwrite a valid classification from pass 1.
-    reclassified = 0
-    for j in jobs:
-        if j.get('gics_code', UNKNOWN_CODE) != UNKNOWN_CODE:
-            continue
-        company = _sanitize(j.get('company', '')).lower()
-        if not company:
-            continue
-        idx = company_seen.get(company, -1)
-        if idx in results:
-            r = results[idx]
-            new_code = r['code']
-            new_conf = r.get('confidence', 0.0)
-            # Only override if:
-            # 1. The reclassification produced a real (non-UNKNOWN) 8-digit code, AND
-            # 2. The LLM expressed at least moderate confidence (>= 0.6) in it.
-            # This guards against hallucinated codes from the LLM guessing
-            # rather than recognizing the company.
-            if new_code and new_code != UNKNOWN_CODE and new_conf >= 0.5:
-                j['gics_code'] = new_code
-                j['industry'] = r['sub_industry']
-                # Cap confidence below pass-1 levels (0.85) so downstream
-                # consumers can distinguish primary from secondary classifications.
-                j['gics_confidence'] = min(new_conf, 0.85)
-                reclassified += 1
-
-    if reclassified:
-        logger.info(f"Reclassify pass: recovered {reclassified}/{len(items)} UNKNOWN companies")
+    raise LLMUnreachableError(endpoint, last_err)

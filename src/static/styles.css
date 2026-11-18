@@ -1,0 +1,1181 @@
+:root {
+  --bg: #0f1115;
+  --panel: #161a22;
+  --panel-2: #1d2230;
+  --text: #e6e8ee;
+  --text-dim: #9aa3b2;
+  --text-bright: #f1f5ff;
+  --muted: #9aa3b2;
+  --border: #2a3142;
+  --accent: #4f8cff;
+  --accent-2: #6ea3ff;
+  --accent-soft: rgba(79, 140, 255, 0.18);
+  --green: #34c759;
+  --red: #ff5a5f;
+  --amber: #f5a524;
+  --shadow: 0 2px 8px rgba(0,0,0,0.35);
+  --radius: 8px;
+  --sidebar-w: 220px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: row;
+}
+a { color: var(--accent-2); text-decoration: none; }
+a:hover { text-decoration: underline; }
+h1 { font-size: 1.5rem; margin: 0 0 1rem; padding-bottom: 0.5rem;
+     border-bottom: 1px solid var(--border); }
+h2 { font-size: 1.15rem; margin: 1.5rem 0 0.75rem; }
+h3 { font-size: 0.95rem; margin: 0 0 0.5rem; color: var(--text-dim); font-weight: 600;
+     text-transform: uppercase; letter-spacing: 0.04em; }
+code, pre { font-family: var(--mono); }
+pre { background: var(--panel-2); padding: 0.75rem 1rem; border-radius: var(--radius);
+      overflow-x: auto; border: 1px solid var(--border); }
+
+/* Sidebar ----------------------------------------------------------- */
+aside.sidebar {
+  width: var(--sidebar-w);
+  min-width: var(--sidebar-w);
+  height: 100vh;
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 1rem 0;
+}
+.sidebar .brand {
+  font-weight: 700;
+  font-size: 1.05rem;
+  padding: 0 1.25rem 1rem;
+  border-bottom: 1px solid var(--border);
+  letter-spacing: 0.02em;
+}
+.sidebar .brand .dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); margin-right: 0.5em; vertical-align: middle;
+}
+.sidebar nav { display: flex; flex-direction: column; padding: 0.75rem 0; }
+.sidebar nav a {
+  display: block; padding: 0.55rem 1.25rem; color: var(--text);
+  border-left: 3px solid transparent; transition: background 0.1s;
+}
+.sidebar nav a:hover { background: var(--panel-2); text-decoration: none; }
+.sidebar nav a.active {
+  background: var(--panel-2); border-left-color: var(--accent); color: var(--text-bright);
+}
+.sidebar .run-status {
+  margin: auto 1.25rem 1rem; padding: 0.75rem;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.sidebar .run-status .label {
+  font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;
+  letter-spacing: 0.06em; margin-bottom: 0.3rem;
+}
+.sidebar .run-status .indicator {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--text-dim); margin-right: 0.4em; vertical-align: middle;
+}
+.sidebar .run-status.is-running .indicator {
+  background: var(--green); box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.6);
+  animation: pulse 1.6s infinite;
+}
+.sidebar .run-status form { margin-top: 0.6rem; }
+.sidebar footer {
+  padding: 0.75rem 1.25rem; border-top: 1px solid var(--border);
+  font-size: 0.8rem; color: var(--text-dim);
+}
+.sidebar footer .count { color: var(--text); font-weight: 600; }
+
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.6); }
+  70% { box-shadow: 0 0 0 8px rgba(52, 199, 89, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(52, 199, 89, 0); }
+}
+
+/* Main pane --------------------------------------------------------- */
+.main {
+  flex: 1; min-width: 0; padding: 1.5rem 2rem; max-width: 1200px;
+}
+.running-banner {
+  display: flex; align-items: center; gap: 0.6rem;
+  padding: 0.6rem 1rem; margin-bottom: 1rem;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.running-banner .dot {
+  width: 10px; height: 10px; border-radius: 50%; background: var(--green);
+  box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.6); animation: pulse 1.6s infinite;
+}
+.meta { color: var(--text-dim); font-size: 0.9rem; }
+.muted { color: var(--text-dim); }
+.dim { color: var(--text-dim); }
+
+/* Filter bar ------------------------------------------------------- */
+.filter-bar {
+  display: flex; gap: 0.4rem; margin-bottom: 1rem; flex-wrap: wrap;
+  align-items: center;
+}
+.filter-pill {
+  padding: 0.35rem 0.9rem; border-radius: 999px; font-size: 0.85rem;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+}
+.filter-pill:hover { background: var(--panel); text-decoration: none; }
+.filter-pill.active {
+  background: var(--accent); border-color: var(--accent); color: white;
+}
+.filter-search {
+  flex: 1; min-width: 200px; max-width: 360px;
+  padding: 0.4rem 0.75rem; border-radius: var(--radius); font-size: 0.85rem;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  font-family: var(--font);
+}
+.filter-search::placeholder { color: var(--text-dim); }
+.filter-search:focus { outline: none; border-color: var(--accent); }
+
+/* Tables ----------------------------------------------------------- */
+table {
+  width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
+}
+thead th {
+  text-align: left; font-size: 0.75rem; text-transform: uppercase;
+  letter-spacing: 0.04em; color: var(--text-dim); padding: 0.6rem 0.75rem;
+  background: var(--panel-2); border-bottom: 1px solid var(--border); font-weight: 600;
+}
+tbody td { padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--panel-2); }
+.title-cell { color: var(--accent-2); }
+
+/* Badges ----------------------------------------------------------- */
+.badge {
+  display: inline-block; padding: 0.15em 0.6em; border-radius: 999px;
+  font-size: 0.75rem; font-weight: 600; text-transform: lowercase;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+}
+.badge.green { background: rgba(52, 199, 89, 0.15); color: var(--green); border-color: rgba(52, 199, 89, 0.3); }
+.badge.red { background: rgba(255, 90, 95, 0.15); color: var(--red); border-color: rgba(255, 90, 95, 0.3); }
+.badge.blue { background: rgba(79, 140, 255, 0.15); color: var(--accent-2); border-color: rgba(79, 140, 255, 0.3); }
+.badge.amber { background: rgba(245, 165, 36, 0.15); color: var(--amber); border-color: rgba(245, 165, 36, 0.3); }
+.badge.error { background: rgba(255, 90, 95, 0.15); color: var(--red); border-color: rgba(255, 90, 95, 0.3); }
+.badge.ok { background: rgba(52, 199, 89, 0.15); color: var(--green); border-color: rgba(52, 199, 89, 0.3); }
+.badge.starred { background: rgba(212, 175, 55, 0.35); color: #d4af37; border-color: rgba(212, 175, 55, 0.6); }
+.badge .pulse { animation: pulse 1.6s infinite; }
+
+/* Cards ------------------------------------------------------------ */
+.cards {
+  display: grid; gap: 0.75rem; margin: 1rem 0;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+}
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 0.9rem 1rem; box-shadow: var(--shadow);
+}
+.card h3 {
+  margin: 0 0 0.4rem; font-size: 0.7rem; color: var(--text-dim);
+  text-transform: uppercase; letter-spacing: 0.06em;
+}
+.card .value { font-size: 1.4rem; font-weight: 600; color: var(--text-bright); }
+.card .value.green { color: var(--green); }
+.card .value.red { color: var(--red); }
+.card .value.dim { color: var(--text-dim); }
+.card.alert { border-color: var(--red); }
+.card.alert .value { color: var(--red); }
+
+/* Empty states ----------------------------------------------------- */
+.empty-state {
+  text-align: center; padding: 3rem 1rem; color: var(--text-dim);
+  border: 1px dashed var(--border); border-radius: var(--radius);
+  background: var(--panel);
+}
+.empty-state .icon { font-size: 2rem; display: block; margin-bottom: 0.5rem; }
+.empty-state .hint { font-size: 0.85rem; margin-top: 0.5rem; }
+.empty-state code { background: var(--panel-2); padding: 0.1em 0.4em; border-radius: 3px; }
+
+/* Job detail ------------------------------------------------------- */
+.description-box {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 1rem; white-space: pre-wrap; max-height: 360px; overflow-y: auto;
+  font-size: 0.9rem;
+}
+.verdict {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 0.9rem 1rem; margin-bottom: 0.75rem;
+}
+.verdict .pass {
+  font-size: 0.8rem; color: var(--text-dim); margin-bottom: 0.4rem;
+  font-family: var(--mono);
+}
+.verdict-grid {
+  display: grid; gap: 0.5rem 1rem; margin-top: 0.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+.verdict-cell { font-size: 0.9rem; }
+.verdict-cell .label {
+  font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--text-dim); display: block;
+}
+.verdict-cell .value { color: var(--text); }
+.verdict-cell .value.boolean-yes { color: var(--green); font-weight: 600; }
+.verdict-cell .value.boolean-no { color: var(--red); font-weight: 600; }
+.verdict-list {
+  margin: 0.3rem 0 0; padding-left: 1.2rem; font-size: 0.9rem;
+}
+.verdict-list li { margin-bottom: 0.2rem; }
+.verdict-reasoning {
+  margin-top: 0.5rem; padding-top: 0.5rem; border-top: 1px solid var(--border);
+  font-size: 0.9rem;
+}
+.verdict-rejection {
+  background: rgba(255, 90, 95, 0.08); border-left: 3px solid var(--red);
+  padding: 0.6rem 0.8rem; margin: 0.5rem 0; border-radius: 0 var(--radius) var(--radius) 0;
+  font-size: 0.9rem;
+}
+.verdict-rejection .label {
+  font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--red); display: block; margin-bottom: 0.2rem;
+}
+
+/* Forms ------------------------------------------------------------ */
+label {
+  display: block; margin: 0.8rem 0 0.25rem; font-size: 0.85rem;
+  color: var(--text-dim);
+}
+.help-text {
+  display: block; margin: 0.1rem 0 0.5rem; font-size: 0.8rem; color: var(--text-dim);
+}
+input[type="text"], input[type="number"], input[type="search"], textarea {
+  width: 100%; padding: 0.55rem 0.75rem; border-radius: var(--radius);
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  font-family: var(--font); font-size: 0.9rem;
+}
+input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus, textarea:focus {
+  outline: none; border-color: var(--accent);
+}
+input[type="checkbox"] { margin-right: 0.4rem; accent-color: var(--accent); }
+label.checkbox-label {
+  display: flex; align-items: center; gap: 0.5rem; color: var(--text);
+  font-size: 0.9rem;
+}
+textarea { font-family: var(--mono); font-size: 0.85rem; resize: vertical; }
+button, .btn {
+  display: inline-block; padding: 0.55rem 1.1rem; border-radius: var(--radius);
+  background: var(--accent); color: white; border: 1px solid var(--accent);
+  cursor: pointer; font-family: var(--font); font-size: 0.9rem; font-weight: 500;
+  text-decoration: none;
+}
+button:hover, .btn:hover { background: var(--accent-2); border-color: var(--accent-2); text-decoration: none; }
+button:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn-stop { background: var(--red); border-color: var(--red); }
+.btn-stop:hover { background: #ff7a7f; border-color: #ff7a7f; }
+.actions { margin: 1rem 0; }
+
+.note {
+  background: var(--panel-2); border-left: 3px solid var(--amber);
+  padding: 0.6rem 0.9rem; border-radius: 0 var(--radius) var(--radius) 0;
+  font-size: 0.85rem; margin: 0.5rem 0 1rem;
+}
+.good {
+  background: rgba(52, 199, 89, 0.12); border-left: 3px solid var(--green);
+  padding: 0.6rem 0.9rem; border-radius: 0 var(--radius) var(--radius) 0;
+  font-size: 0.9rem; margin-bottom: 1rem;
+}
+.bad {
+  background: rgba(255, 90, 95, 0.12); border-left: 3px solid var(--red);
+  padding: 0.6rem 0.9rem; border-radius: 0 var(--radius) var(--radius) 0;
+  font-size: 0.9rem; margin-bottom: 1rem;
+}
+
+/* Pagination ------------------------------------------------------- */
+.pagination {
+  display: flex; justify-content: space-between; align-items: center;
+  margin: 1rem 0; gap: 1rem; flex-wrap: wrap;
+}
+.pagination .page-link {
+  padding: 0.4rem 0.85rem; border-radius: var(--radius); font-size: 0.85rem;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+}
+.pagination .page-link:hover { background: var(--panel); text-decoration: none; }
+.pagination .page-link.disabled {
+  opacity: 0.4; pointer-events: none;
+}
+.pagination .page-info { color: var(--text-dim); font-size: 0.85rem; }
+
+/* GICS Column Browser */
+.gics-browser {
+  display: flex; gap: 0; border: 1px solid var(--border); border-radius: 6px;
+  overflow: hidden; margin: 0.5em 0; min-height: 280px; height: 280px; background: var(--panel);
+}
+.gics-col {
+  flex: 1; min-width: 0; border-right: 1px solid var(--border); display: flex; flex-direction: column;
+}
+.gics-col:last-child { border-right: none; }
+.gics-col-header {
+  padding: 0.4em 0.6em; font-size: 0.75em; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.04em; color: var(--muted); background: var(--panel-2); border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.gics-col-items {
+  flex: 1; overflow-y: auto; font-size: 0.85em;
+}
+.gics-item {
+  padding: 0.35em 0.6em; cursor: pointer; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 0.4em; transition: background 0.1s;
+  color: var(--text);
+}
+.gics-item:hover { background: var(--panel-2); }
+.gics-item:focus { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--panel-2); }
+.gics-item.selected { background: var(--accent-soft); color: var(--text-bright); }
+.gics-item .gics-code { color: var(--muted); font-size: 0.85em; font-family: monospace; }
+.gics-item .gics-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gics-item .gics-check { width: 14px; height: 14px; cursor: pointer; flex-shrink: 0; accent-color: var(--accent); }
+.gics-current {
+  display: flex; flex-wrap: wrap; gap: 0.3em; margin: 0.4em 0; min-height: 1.5em;
+}
+.gics-tag {
+  display: inline-flex; align-items: center; gap: 0.25em; padding: 0.15em 0.5em;
+  background: var(--accent-soft); border: 1px solid var(--accent); border-radius: 12px; font-size: 0.8em;
+  color: var(--text-bright);
+}
+.gics-tag .remove {
+  cursor: pointer; color: var(--red); font-weight: bold;
+  background: none; border: none; padding: 0 0.1em; font-size: 1em;
+}
+.gics-search {
+  width: 100%; padding: 0.4em 0.6em; border: 1px solid var(--border); border-radius: 4px;
+  font-size: 0.85em; margin: 0.4em 0; box-sizing: border-box;
+  background: var(--panel); color: var(--text);
+}
+.gics-search:focus { outline: none; border-color: var(--accent); }
+.gics-actions { display: flex; gap: 0.5em; margin: 0.3em 0; }
+.btn-small {
+  padding: 0.25em 0.75em; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel-2); cursor: pointer; font-size: 0.8em; color: var(--text);
+}
+.btn-small:hover { background: var(--panel); border-color: var(--accent); }
+
+/* Replay notice (W8 stub replaced) ---------------------------------- */
+.replay-notice {
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 0.7rem 1rem; font-size: 0.9rem;
+  display: flex; align-items: center; gap: 0.5rem;
+}
+.replay-notice code {
+  background: var(--bg); padding: 0.1em 0.4em; border-radius: 3px;
+  border: 1px solid var(--border);
+}
+
+/* Buttons --------------------------------------------------------- */
+.btn-primary {
+  /* Pull the eye to the most important action on the page. */
+  background: var(--accent); color: white; border: 1px solid var(--accent);
+}
+.btn-primary:hover {
+  background: var(--accent-2); border-color: var(--accent-2);
+}
+.btn-reclassify {
+  background: var(--accent); color: white; border: 1px solid var(--accent);
+}
+.btn-reclassify:hover {
+  background: var(--accent-2); border-color: var(--accent-2);
+}
+
+/* Re-classify form block on the job detail page ------------------- */
+.reclassify-form {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 1rem 1.2rem; margin: 1rem 0 1.25rem;
+  display: flex; flex-direction: column; gap: 0.5rem;
+  border-left: 3px solid var(--accent);
+}
+.reclassify-form .btn-primary {
+  align-self: flex-start;
+  font-weight: 600; padding: 0.6rem 1.4rem;
+}
+.reclassify-form .help-text {
+  margin: 0; max-width: 60ch;
+}
+
+/* Job detail page -------------------------------------------------- */
+.breadcrumb {
+  font-size: 0.85rem; color: var(--text-dim); margin: 0 0 0.5rem;
+}
+.detail-header {
+  margin-bottom: 0.5rem;
+}
+.detail-header-main h1 {
+  margin-bottom: 0.35rem;
+}
+.detail-company {
+  margin: 0 0 0.5rem; font-size: 1rem; color: var(--text);
+}
+.detail-company strong { color: var(--text-bright); }
+
+.detail-section {
+  margin-top: 1.25rem;
+  padding-top: 0.25rem;
+}
+.detail-section h2 {
+  margin-top: 0;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.4rem;
+}
+
+/* Key/value grid used inside detail sections */
+.detail-grid {
+  display: grid; gap: 0.75rem 1.25rem;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 0.85rem 1rem;
+}
+.detail-cell { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; }
+.detail-cell .label {
+  font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--text-dim); display: block;
+}
+.detail-cell .value {
+  color: var(--text); font-size: 0.95rem; word-break: break-word;
+}
+.mono { font-family: var(--mono); font-size: 0.92em; }
+
+.summary-box {
+  margin-top: 0.75rem; background: var(--panel); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 0.85rem 1rem;
+  font-size: 0.95rem; line-height: 1.55;
+  white-space: pre-wrap;
+}
+.rejection-detail {
+  margin-top: 0.5rem; padding-top: 0.5rem;
+  border-top: 1px solid rgba(255, 90, 95, 0.25);
+  font-size: 0.9rem; color: var(--text);
+  font-family: var(--mono); white-space: pre-wrap;
+}
+
+/* Dashboard section break between metric cards and runs history --- */
+.section-break {
+  border-top: 1px solid var(--border);
+  margin: 1.5rem 0 0.5rem;
+  position: relative;
+}
+.section-break::after {
+  /* Subtle accent dot — a quiet visual seam rather than a hard line. */
+  content: ""; position: absolute; left: 0; top: -1px;
+  width: 80px; height: 2px; background: var(--accent);
+}
+
+/* Stage timings cell on the runs table --------------------------- */
+.stages { font-family: var(--mono); font-size: 0.82em; color: var(--text-dim); white-space: nowrap; }
+
+/* Responsive ------------------------------------------------------- */
+@media (max-width: 720px) {
+  body { flex-direction: column; }
+  aside.sidebar {
+    width: 100%; min-width: 0; height: auto; position: relative;
+    border-right: none; border-bottom: 1px solid var(--border);
+  }
+  .sidebar nav { flex-direction: row; flex-wrap: wrap; }
+  .sidebar .run-status { margin: 0.75rem 1rem; }
+  .sidebar footer { display: none; }
+  .main { padding: 1rem; }
+  .gics-browser { flex-direction: column; height: auto; min-height: 0; }
+  .gics-col { border-right: none; border-bottom: 1px solid var(--border); min-height: 160px; }
+  .gics-col:last-child { border-bottom: none; }
+}
+
+/* Settings form spacing fixes ---------------------------------------- */
+label { display: block; margin: 1.2rem 0 0.3rem; font-size: 0.85rem; color: var(--text-dim); }
+.help-text { display: block; margin: 0.2rem 0 0.8rem; font-size: 0.8rem; color: var(--text-dim); }
+input[type="text"], input[type="search"] { max-width: 100%; }
+input[type="number"] { max-width: 160px; }
+textarea { margin-bottom: 1rem; }
+button, .btn { margin-top: 1rem; }
+.advanced-raw { margin-top: 2.5rem; padding-top: 1.5rem; border-top: 1px solid var(--border); }
+.advanced-raw summary { cursor: pointer; color: var(--text-dim); font-size: 0.9rem; padding: 0.5rem 0; }
+.advanced-raw summary:hover { color: var(--accent-2); }
+.settings-actions { margin-top: 1.5rem; }
+.checkbox-label { margin: 1rem 0; }
+
+/* Sectioned settings form -------------------------------------------- */
+/* Wraps each logical group of controls in a card-like container so the
+   /settings page reads as a sequence of clear sections rather than one
+   flat list. The legend sits on the top border, in the panel-2 fill. */
+.settings-section {
+  margin: 1.6rem 0;
+  padding: 1.25rem 1.4rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.settings-section > legend {
+  padding: 0.2rem 0.7rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.settings-section > .section-note {
+  margin: 0 0 0.6rem;
+  font-size: 0.82rem;
+  color: var(--text-dim);
+}
+/* Suppress the giant top margin on the first label inside a section so
+   the fieldset's own top padding gives the breathing room instead. */
+.settings-section > label:first-of-type {
+  margin-top: 0.4rem;
+}
+
+/* Dashboard card subtitle (used under the DB-size card to show job count). */
+.card .subtle {
+  margin-top: 0.25rem;
+  font-size: 0.72rem;
+  color: var(--text-dim);
+  letter-spacing: 0.02em;
+}
+
+/* Inline field-level validation errors. Marks an input with a red border
+   and renders a small message below it. Set by the JS shim in
+   settings.html based on `field_errors_json`. */
+.field-error {
+  border-color: var(--red) !important;
+  outline: 1px solid var(--red);
+  outline-offset: 0;
+}
+.field-error-msg {
+  display: block;
+  color: var(--red);
+  font-size: 0.8rem;
+  margin: 0.2rem 0 0.6rem;
+  padding-left: 0.4rem;
+  border-left: 2px solid var(--red);
+}
+
+/* Sticky save bar pinned to the bottom of the viewport so the primary
+   save action is always visible regardless of scroll position. */
+.sticky-save {
+  position: fixed;
+  left: 0; right: 0; bottom: 0;
+  background: var(--panel-2);
+  border-top: 2px solid var(--accent);
+  padding: 0.7rem 1.2rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  z-index: 100;
+  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.25);
+}
+.sticky-save-text {
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}
+.sticky-save .btn { margin-top: 0; }
+
+/* Brief visual highlight on the form's actual save button after the
+   user clicks the sticky bar, so they see where the action lands. */
+.btn-pulse {
+  animation: btn-pulse-anim 1.2s ease-out;
+}
+@keyframes btn-pulse-anim {
+  0%   { box-shadow: 0 0 0 0 rgba(127, 184, 255, 0.6); }
+  100% { box-shadow: 0 0 0 18px rgba(127, 184, 255, 0); }
+}
+
+/* Auto-growing textareas: expand with content but allow manual resize. */
+textarea.autogrow {
+  min-height: 3em;
+  resize: vertical;
+  overflow: auto;
+}
+
+/* ==================================================================== *
+ * Redesign: plain-English settings + grouped dashboard
+ * ==================================================================== */
+
+/* Page lead ---------------------------------------------------------- */
+/* One plain sentence under the h1 saying what the page is for. */
+.page-lead {
+  margin: -0.4rem 0 1.4rem;
+  max-width: 68ch;
+  font-size: 0.95rem;
+  color: var(--text-dim);
+}
+.page-lead strong { color: var(--text); font-weight: 600; }
+
+/* Dashboard stat groups ---------------------------------------------- */
+/* Each group (Pipeline / Match queue / DB health) is a labelled band so
+   the numbers read as three answers, not nine loose tiles. */
+.stat-group { margin: 0 0 1.75rem; }
+.stat-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--border);
+}
+.stat-group-head h2 {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--text-bright);
+}
+.stat-group-head h2::before {
+  /* Short accent tick so each band has a visible anchor point. */
+  content: "";
+  display: inline-block;
+  width: 3px; height: 0.8em;
+  margin-right: 0.55em;
+  vertical-align: -0.05em;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.stat-group-head .group-note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-dim);
+}
+.stat-group-head .group-link {
+  margin-left: auto;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.stat-group .cards { margin: 0.75rem 0 0; }
+
+/* Colour is reserved for meaning: green = good, amber = needs a look,
+   red = broken. Everything else stays neutral. */
+.stat-group--queue .stat-group-head h2::before { background: var(--green); }
+.stat-group--db .stat-group-head h2::before { background: var(--text-dim); }
+
+/* Cards -------------------------------------------------------------- */
+.card .value.amber { color: var(--amber); }
+.card .value.value-sm { font-size: 1.05rem; line-height: 1.35; }
+.card.warn { border-color: rgba(245, 165, 36, 0.55); }
+.card.warn .value { color: var(--amber); }
+.card.good { border-color: rgba(52, 199, 89, 0.45); }
+
+/* Clickable stat card: the whole tile is the hit target. */
+a.card,
+.card-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+  transition: border-color 0.12s, transform 0.12s, background 0.12s;
+}
+a.card:hover,
+.card-link:hover {
+  text-decoration: none;
+  border-color: var(--accent);
+  background: var(--panel-2);
+  transform: translateY(-1px);
+}
+a.card:focus-visible,
+.card-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.card .card-go {
+  display: block;
+  margin-top: 0.4rem;
+  font-size: 0.72rem;
+  color: var(--accent-2);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+a.card:hover .card-go,
+.card-link:hover .card-go { opacity: 1; }
+
+/* Compact one-line empty state used inside a stat group or table slot. */
+.empty-inline {
+  padding: 0.85rem 1rem;
+  margin-top: 0.75rem;
+  font-size: 0.88rem;
+  color: var(--text-dim);
+  background: var(--panel);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+.empty-inline code {
+  background: var(--panel-2);
+  padding: 0.1em 0.4em;
+  border-radius: 3px;
+}
+
+/* Runs table --------------------------------------------------------- */
+/* The full column set is wide; let it scroll sideways rather than
+   squeezing numbers into unreadable columns. */
+.table-scroll {
+  overflow-x: auto;
+  border-radius: var(--radius);
+  -webkit-overflow-scrolling: touch;
+}
+.table-scroll table { min-width: 860px; }
+tbody tr.run-row:hover { background: var(--accent-soft); }
+tbody tr.run-row td { white-space: nowrap; }
+.run-link { color: var(--accent-2); font-weight: 600; font-family: var(--mono); }
+.run-link-go {
+  font-family: var(--font);
+  font-weight: 500;
+  font-size: 0.82rem;
+  opacity: 0.55;
+}
+tbody tr.run-row:hover .run-link-go { opacity: 1; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.num-zero { color: var(--text-dim); }
+
+/* Jobs table ---------------------------------------------------------- */
+/* Fixed layout + per-column widths so Title/Company/Scraped stay on one
+   or two lines instead of wrapping the whole row. */
+.jobs-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.jobs-table th,
+.jobs-table td {
+  overflow: hidden;
+}
+.jobs-table th:nth-child(1) { width: 30%; }   /* Title */
+.jobs-table th:nth-child(2) { width: 18%; }   /* Company */
+.jobs-table th:nth-child(3) { width: 14%; }   /* Location */
+.jobs-table th:nth-child(4) { width: 10%; }   /* Status */
+.jobs-table th:nth-child(5) { width: 14%; }   /* Reason */
+.jobs-table th:nth-child(6) { width: 14%; }   /* Scraped */
+.jobs-table .cell-title {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.jobs-table .cell-scraped {
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+/* Line-clamp via a wrapping inline-block so the <td> stays `table-cell`
+   and `table-layout: fixed` keeps its columns aligned. Setting
+   `display: -webkit-box` directly on a <td> breaks the fixed layout and
+   collapses adjacent cells into the same column. */
+.jobs-table .cell-company .cell-clamp,
+.jobs-table .cell-location .cell-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+/* Settings ------------------------------------------------------------ */
+/* "Start here" band: the handful of knobs that actually get touched. */
+.settings-essentials {
+  border-left: 3px solid var(--accent);
+  background: var(--panel);
+}
+.settings-essentials > legend { color: var(--text-bright); }
+
+/* Sub-heading inside a section, for grouping two or three related
+   controls without opening a whole new fieldset. */
+.field-group-title {
+  margin: 1.6rem 0 0.2rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+.settings-section > .field-group-title:first-of-type { margin-top: 0.4rem; }
+
+/* Two short number fields side by side instead of a tall stack. */
+.field-pair {
+  display: grid;
+  gap: 0 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+.field-pair > div { min-width: 0; }
+.field-pair label:first-child { margin-top: 0.4rem; }
+
+/* Advanced disclosure -------------------------------------------------- */
+.advanced-block {
+  margin: 2rem 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.advanced-block > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 0.9rem 1.1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+  border-radius: var(--radius);
+}
+.advanced-block > summary::-webkit-details-marker { display: none; }
+.advanced-block > summary::before {
+  content: "›";
+  display: inline-block;
+  font-size: 1.15rem;
+  line-height: 1;
+  color: var(--accent);
+  transition: transform 0.15s ease;
+}
+.advanced-block[open] > summary::before { transform: rotate(90deg); }
+.advanced-block > summary:hover { background: var(--panel-2); color: var(--text-bright); }
+.advanced-block > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.advanced-block > summary .summary-note {
+  font-weight: 400;
+  font-size: 0.82rem;
+  color: var(--text-dim);
+}
+.advanced-block[open] > summary {
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.advanced-body { padding: 0.25rem 1.1rem 1.1rem; }
+.advanced-body > .settings-section:first-child { margin-top: 1rem; }
+
+/* Config health strip -------------------------------------------------- */
+/* Surfaces the one setting that silently switches classification off. */
+.config-health {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+  padding: 0.7rem 1rem;
+  margin: 0 0 1.25rem;
+  border-radius: var(--radius);
+  font-size: 0.88rem;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+.config-health .health-dot {
+  width: 9px; height: 9px; border-radius: 50%;
+  margin-top: 0.42rem; flex-shrink: 0;
+  background: var(--green);
+}
+.config-health.is-bad { border-color: var(--red); background: rgba(255, 90, 95, 0.09); }
+.config-health.is-bad .health-dot { background: var(--red); }
+.config-health strong { color: var(--text-bright); }
+.config-health .health-body { min-width: 0; }
+.config-health .health-body p { margin: 0.2rem 0 0; color: var(--text-dim); }
+
+/* Sticky save ---------------------------------------------------------- */
+/* Sit beside the sidebar, not on top of it, and keep the last field
+   clear of the bar. */
+.sticky-save { left: var(--sidebar-w); }
+.main.has-sticky-save { padding-bottom: 6rem; }
+.sticky-save-text code {
+  background: var(--bg);
+  padding: 0.1em 0.4em;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+}
+
+@media (max-width: 720px) {
+  .sticky-save { left: 0; }
+  .stat-group-head .group-link { margin-left: 0; }
+  .field-pair { grid-template-columns: 1fr; }
+}
+
+/* Application tracking (Phase 2) -------------------------------------- */
+/* Semantic badge colours for the application lifecycle. `.badge.amber`
+   already exists above and is reused for the 'applied' state, so it is
+   deliberately not redefined here. */
+.badge.gray {
+  background: rgba(154, 163, 178, 0.18);
+  color: #9aa3b2;
+  border-color: rgba(154, 163, 178, 0.3);
+}
+.badge.violet {
+  background: rgba(168, 85, 247, 0.18);
+  color: #a855f7;
+  border-color: rgba(168, 85, 247, 0.35);
+}
+.badge.dim {
+  background: rgba(154, 163, 178, 0.10);
+  color: var(--text-dim);
+  border-color: rgba(154, 163, 178, 0.18);
+}
+
+/* Applications table -------------------------------------------------- */
+/* Same fixed-layout approach as .jobs-table, widened to 7 columns so the
+   two date columns and the action buttons each get a stable slot. */
+.app-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.app-table th,
+.app-table td {
+  overflow: hidden;
+}
+.app-table th:nth-child(1) { width: 24%; }   /* Title */
+.app-table th:nth-child(2) { width: 16%; }   /* Company */
+.app-table th:nth-child(3) { width: 12%; }   /* Location */
+.app-table th:nth-child(4) { width: 10%; }   /* App Status */
+.app-table th:nth-child(5) { width: 12%; }   /* Applied */
+.app-table th:nth-child(6) { width: 12%; }   /* Responded */
+.app-table th:nth-child(7) { width: 14%; }   /* Actions */
+.app-table .cell-title {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* Same inline-block clamp trick as .jobs-table: applying the line clamp to
+   the <td> itself breaks `table-layout: fixed`. The .jobs-table rules are
+   scoped to that class, so .app-table needs its own copy. */
+.app-table .cell-company .cell-clamp,
+.app-table .cell-location .cell-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.app-table .cell-dt {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+  font-size: 0.85rem;
+}
+/* Wrap rather than overflow if the button labels outgrow the column. */
+.app-table .actions {
+  display: flex;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.app-table .actions form { display: inline-flex; }
+
+/* Flash messages ------------------------------------------------------ */
+/* Used by the job-detail reclassify form and the applications page. These
+   classes were referenced in templates but never defined. */
+.flash {
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  margin-bottom: 0.75rem;
+  font-size: 0.9rem;
+}
+.flash-ok {
+  background: rgba(52, 199, 89, 0.18);
+  color: var(--green);
+  border: 1px solid rgba(52, 199, 89, 0.4);
+}
+.flash-err {
+  background: rgba(255, 90, 95, 0.18);
+  color: var(--red);
+  border: 1px solid rgba(255, 90, 95, 0.4);
+}
+
+/* Compact button for inline table-cell actions (applications page). */
+.btn-mini {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  text-decoration: none;
+  line-height: 1.2;
+}
+.btn-mini:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  text-decoration: none;
+}
+
+/* Application action strip on the job detail page. */
+.application-actions .actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+.application-actions .actions form {
+  display: inline;
+}
+.application-actions .actions button {
+  margin: 0;
+}
+
+/* Single form wrapping date input + action buttons per state. */
+.actions-form {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 0.5rem;
+}
+.actions-form button {
+  margin: 0;
+}
+.action-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.85rem;
+  color: var(--text-dim);
+}
+.action-date input[type="date"] {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.25rem 0.5rem;
+  font-family: inherit;
+  font-size: 0.85rem;
+  color-scheme: dark;
+}
+
+/* Free edit of dates (no state change). */
+.edit-dates {
+  border-top: 1px solid var(--border);
+  margin-top: 1rem;
+  padding-top: 1rem;
+}
+.edit-dates h2 {
+  font-size: 1rem;
+  margin: 0 0 0.5rem;
+}
+.edit-dates p.muted {
+  font-size: 0.85rem;
+  margin: 0 0 0.5rem;
+}
+
+/* Native browser confirm() is bound via the `data-confirm` attribute on a
+   <form> wrapping a destructive button. Used on the job detail action
+   strip's Clear button. */
+.btn-danger {
+  background: rgba(255, 90, 95, 0.12);
+  color: var(--red);
+  border: 1px solid rgba(255, 90, 95, 0.4);
+}
+.btn-danger:hover {
+  background: rgba(255, 90, 95, 0.22);
+  border-color: var(--red);
+  color: var(--red);
+}
+.action-clear-form {
+  display: inline-flex;
+  margin: 0;
+}
+
+/* Thumbs up/down rating buttons on the job detail header.
+   Active = selected by the user; dim = the opposite thumb while the other
+   is selected; idle = no rating yet (both thumbs neutral). Clicking the
+   active thumb clears the rating back to NULL (idle). */
+.thumbs {
+  display: inline-flex;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+.thumbs-form {
+  display: inline-flex;
+  margin: 0;
+}
+.thumb {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.25rem 0.6rem;
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+  filter: grayscale(0.6);
+  opacity: 0.55;
+  transition: filter 0.12s, opacity 0.12s, border-color 0.12s, background 0.12s;
+}
+.thumb:hover {
+  filter: grayscale(0.2);
+  opacity: 0.9;
+}
+.thumb.active.thumb-up {
+  background: rgba(52, 199, 89, 0.18);
+  border-color: var(--green);
+  filter: none;
+  opacity: 1;
+}
+.thumb.active.thumb-down {
+  background: rgba(255, 90, 95, 0.18);
+  border-color: var(--red);
+  filter: none;
+  opacity: 1;
+}
+.thumb.dim {
+  filter: grayscale(1);
+  opacity: 0.3;
+}
+
+/* Compact thumbs for table rows. Same colors but smaller padding so the
+   button pair fits in a narrow column. */
+.thumbs-row {
+  gap: 0.2rem;
+  margin-top: 0;
+}
+.thumbs-row .thumb {
+  padding: 0.1rem 0.35rem;
+  font-size: 0.85rem;
+}
+.cell-rating {
+  width: 1px;
+  white-space: nowrap;
+}
+
+/* Header action row on the job detail page. Layout: [thumbs] [apply form].
+   The apply form holds a date input + Mark Applied button. */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 0.6rem;
+}
+.header-apply-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+}
+.header-apply-form input[type="date"] {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.25rem 0.5rem;
+  font-family: inherit;
+  font-size: 0.85rem;
+  color-scheme: dark;
+}
+.header-edit-dates {
+  margin-top: 0.5rem;
+  font-size: 0.9rem;
+}
+.header-edit-dates summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  user-select: none;
+}
+.header-edit-dates summary:hover {
+  color: var(--text);
+}
+.header-edit-dates .actions-form {
+  margin-top: 0.5rem;
+}
+
+

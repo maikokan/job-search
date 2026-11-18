@@ -2,7 +2,7 @@
 
 Per docs/superpowers/specs/2026-06-23-jobsearch-v2-design.md#6
 
-Runs N sequential LLM calls per batch with different seeds, parses each
+Runs N LLM calls per batch with different seeds (in parallel), parses each
 response into a Verdict, and returns the list of verdicts. Pure function
 (no DB writes — that's the orchestrator's job in W3).
 
@@ -11,11 +11,14 @@ The N=3 default is per the v0.1 spec; escalation to 5 passes (when the
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 from typing import Protocol
 
 from src.classification_models import Verdict
+from src.gics import LLMUnreachableError
+from src.observability import RunLogger, ThreadSafeRunLogger
 
 logger = logging.getLogger(__name__)
 
@@ -120,11 +123,15 @@ def build_verdict_from_response(
     return Verdict(
         pass_number=batch_offset + 1,
         fit=fit,  # type: ignore[arg-type]
-        fit_confidence=_coerce_float(obj.get("fit_confidence")),
+        fit_confidence=_coerce_float(
+            obj.get("fit_confidence")
+            if obj.get("fit_confidence") is not None
+            else obj.get("role_relevance_confidence")
+        ),
         role_relevant=_coerce_bool(obj.get("role_relevant")),
         gics_code=gics_code,
         gics_confidence=_coerce_float(obj.get("confidence") or obj.get("gics_confidence")),
-        reasoning=_coerce_str(obj.get("reasoning")),
+        reasoning=_coerce_str(obj.get("reasoning") or obj.get("reason")),
         key_signals=_coerce_list(obj.get("key_signals")),
         red_flags=_coerce_list(obj.get("red_flags")),
         prompt_version=prompt_version,
@@ -169,6 +176,7 @@ def classify_multi_pass(
     prompt_version: str = "v1",
     model: str = "unknown",
     base_seed: int = 1,
+    runlog: RunLogger | None = None,
 ) -> list[Verdict]:
     """Run N sequential LLM passes for the given jobs.
 
@@ -206,23 +214,68 @@ def classify_multi_pass(
     if not jobs:
         return []
 
-    verdicts: list[Verdict] = []
-    for i in range(n_passes):
+    # The N=3 LLM calls are independent (same jobs + system prompt, only the
+    # seed varies) and the LLM proxy is local, so we run them in parallel
+    # via a ThreadPoolExecutor. Worker threads cannot write to the shared
+    # sqlite3 connection (check_same_thread=True), so we wrap `runlog` in a
+    # ThreadSafeRunLogger and flush from the main thread after each future
+    # resolves. If no runlog is attached (CLI / test path) we just use a
+    # no-op shim and skip the flush.
+    safe_runlog: ThreadSafeRunLogger | None = None
+    if runlog is not None:
+        safe_runlog = ThreadSafeRunLogger(runlog)
+
+    def _one_pass(i: int) -> tuple[int, str]:
         seed = base_seed + i
         user_prompt = prompt_builder(jobs, seed)
         try:
             response = llm_caller(system_prompt, user_prompt)
+        except LLMUnreachableError:
+            logger.error(f"LLM unreachable — pass {i + 1}/{n_passes} will produce empty Verdict")
+            response = ""
         except Exception as e:  # noqa: BLE001 — log and continue, never raise
             logger.warning(f"multi_pass: LLM call failed on pass {i + 1}: {e}")
             response = ""
+        return i, response
 
-        verdict = build_verdict_from_response(
-            raw=response,
-            batch_offset=i,  # one verdict per pass, offset = pass index
-            prompt_version=prompt_version,
-            model=model,
-            seed=seed,
-        )
-        verdicts.append(verdict)
+    # Order of the returned list is completion order, not pass_index. The
+    # aggregator (orchestrate.aggregate_verdicts) operates on the SET of
+    # verdicts — order is irrelevant — and classify.pass events below carry
+    # the pass_index explicitly, so downstream consumers that care about
+    # ordering can sort by it.
+    verdicts: list[Verdict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_passes) as ex:
+        futures = {ex.submit(_one_pass, i): i for i in range(n_passes)}
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                i, response = fut.result()
+            except Exception as e:  # noqa: BLE001 — should not happen (one_pass catches)
+                logger.warning(f"multi_pass: future raised: {e}")
+                continue
+            # Flush any queued llm.call events from the worker thread BEFORE
+            # we emit classify.pass for this pass. classify.pass must follow
+            # its llm.call in run_log ordering so dashboards render correctly.
+            if safe_runlog is not None:
+                safe_runlog.flush()
+            verdict = build_verdict_from_response(
+                raw=response,
+                batch_offset=i,  # one verdict per pass, offset = pass index
+                prompt_version=prompt_version,
+                model=model,
+                seed=base_seed + i,
+            )
+            verdicts.append(verdict)
+            if runlog is not None:
+                runlog.event("classify.pass", stage="classify",
+                             pass_index=i, n_passes=n_passes,
+                             gics_code=verdict.gics_code,
+                             confidence=verdict.gics_confidence,
+                             role_relevant=verdict.role_relevant,
+                             model=model, prompt_version=prompt_version,
+                             response_length=len(response) if response else 0)
+
+    # Final drain in case any straggler events were enqueued.
+    if safe_runlog is not None:
+        safe_runlog.close()
 
     return verdicts

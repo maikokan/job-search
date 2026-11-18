@@ -1,0 +1,6 @@
+# rg / fd / ripgrep ignore
+# Files matched here are hidden from local search tools but still tracked by
+# git. Used to keep agent session notes searchable for OpenCode while
+# excluding them from any tooling that scans the tree.
+!.slim/deepwork/
+!.slim/deepwork/**

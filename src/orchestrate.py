@@ -22,6 +22,7 @@ import logging
 
 from src.classification_models import Decision, Verdict, aggregate_verdicts
 from src.db import save_decision, save_verdict
+from src.gics import GICS_SYSTEM_PROMPT
 from src.multi_pass import (
     DEFAULT_N_PASSES,
     LLMCaller,
@@ -42,15 +43,17 @@ def _apply_decision_to_job(
     job_id_str: str,
     decision: Decision,
 ) -> None:
+    # No commit here — Pipeline.run() owns the transaction boundary.
     """Update the job row to reflect the aggregated decision.
 
-    - outcome='notify'  → status='active', gics_code + gics_confidence set.
-    - outcome='reject'  → status='rejected', rejection_reason set.
-    - outcome='uncertain' → status='active' (manual review surface);
-      gics_code/gics_confidence still updated so the user can see the
-      majority signal.
-    - outcome='escalate' → status='active' (caller will run more passes
-      and re-call).
+    - outcome='notify'    → status='approved', gics_code + gics_confidence set.
+    - outcome='reject'    → status='rejected', rejection_reason set.
+    - outcome='uncertain' → status='unknown', gics_code/gics_confidence
+                            still updated so the user can see the majority
+                            signal; job stays in DB for re-classification
+                            on next run.
+    - outcome='escalate'  → status='unknown', same as uncertain; the caller
+                            will run more passes and re-call.
     """
     if decision.outcome == "reject":
         conn.execute(
@@ -69,11 +72,12 @@ def _apply_decision_to_job(
                 job_id_str,
             ),
         )
-    else:
+    elif decision.outcome == "notify":
         conn.execute(
             '''
             UPDATE jobs
-            SET gics_code = ?,
+            SET status = 'approved',
+                gics_code = ?,
                 gics_confidence = ?
             WHERE id = ?
             ''',
@@ -83,7 +87,21 @@ def _apply_decision_to_job(
                 job_id_str,
             ),
         )
-    conn.commit()
+    else:  # 'uncertain' or 'escalate' → status='unknown'
+        conn.execute(
+            '''
+            UPDATE jobs
+            SET status = 'unknown',
+                gics_code = ?,
+                gics_confidence = ?
+            WHERE id = ?
+            ''',
+            (
+                decision.aggregated_gics_code,
+                decision.confidence,
+                job_id_str,
+            ),
+        )
 
 
 def classify_and_persist(
@@ -97,6 +115,7 @@ def classify_and_persist(
     llm_caller: LLMCaller,
     n_passes: int = DEFAULT_N_PASSES,
     max_llm_calls: int = 0,
+    runlog=None,
 ) -> list[Decision]:
     """Run multi-pass classification for a batch of jobs and persist results.
 
@@ -163,6 +182,12 @@ def classify_and_persist(
             decisions.append(decision)
             save_decision(conn, job_id_str, decision, prompt_version, model)
             _apply_decision_to_job(conn, job_id_str, decision)
+            if runlog:
+                runlog.event("classify.job", stage="classify",
+                             job_id=job_id_str,
+                             outcome="uncertain",
+                             rejection_reason="max_llm_calls_budget_exhausted",
+                             num_passes=0)
             continue
 
         # 1. Multi-pass LLM calls.
@@ -171,7 +196,7 @@ def classify_and_persist(
             jobs=[job],
             prompt_builder=prompt_builder,
             llm_caller=llm_caller,
-            system_prompt="",
+            system_prompt=GICS_SYSTEM_PROMPT,
             n_passes=passes_this_job,
             prompt_version=prompt_version,
             model=model,
@@ -181,6 +206,15 @@ def classify_and_persist(
         # 2. Aggregate.
         decision = aggregate_verdicts(verdicts)
         decisions.append(decision)
+        if runlog:
+            runlog.event("classify.job", stage="classify",
+                         job_id=job_id_str,
+                         gics_code=decision.aggregated_gics_code,
+                         gics_confidence=decision.confidence,
+                         outcome=decision.outcome,
+                         rejection_reason=decision.rejection_reason,
+                         num_passes=decision.num_passes,
+                         role_relevant=decision.aggregated_role_relevant)
 
         # 3. Persist each Verdict (idempotent).
         for v in verdicts:

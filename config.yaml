@@ -1,118 +1,102 @@
 ai:
-  model: "openai/gpt-4.1-nano"
-  # API key is read from the OPENAI_API_KEY environment variable.
-  # Set it in .env (gitignored) or your shell. See .env.example for the template.
+  model: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017
   api_key_env: OPENAI_API_KEY
-  endpoint: "http://localhost:20128/v1/chat/completions"
+  endpoint: http://localhost:20128/v1/chat/completions
   classify_batch_size: 5
   enrich_batch_size: 5
-
 classification:
-  # Cap on description length sent to LLM (chars). 0 = no cap (send full).
-  # 1500 chars is enough context for GICS classification (company identity
-  # is usually in the first 1-2k chars of a JD) while keeping prompts short
-  # enough to fit batches of 5 within token limits and leave room for the
-  # response.
   description_max_chars: 1500
-  # Confidence threshold below which a numeric LLM response is treated as UNKNOWN
-  # and stored as UNKNOWN_CODE (0).
   confidence_threshold: 0.4
-  # If true, run a secondary classification pass on jobs that pass 1 returned
-  # as UNKNOWN_CODE. Off by default — the LLM tends to produce confidently
-  # wrong codes for genuinely unknown firms, and those wrong codes can fall
-  # inside desired_gics and slip through. Enable if recovering borderline
-  # cases is more important than avoiding false positives.
-  reclassify_unknowns: false
-
+  reclassify_unknowns: true
 search:
   terms:
-    - intern
-    - internship
-    - analyst
-    - summer
-    - off-cycle
+  - graduate
+  - placement
+  - summer
+  - trainee
+  - off-cycle
+  - '2027'
+  - '2028'
   locations:
-    - Hong Kong
-  hours_old: 48
+  - Hong Kong
+  hours_old: 24
   results_per_term: 100
-  is_remote: false
-
+  is_remote: true
 scrapers:
   sites:
-    - linkedin
+  - linkedin
   linkedin_fetch_description: true
   max_workers: 8
-
 database:
   path: data/jobs.db
-  retention_days: 365
-
+  prune:
+    interval_hours: 168.0
+    approved_days: -1
+    rejected_days: -1
+    unknown_days: -1
+    warn_size_mb: 0
+  application:
+    ghosted_after_days: 30
+  retention_days: 0
 reject_words:
-  - Senior
-  - Sr.
-  - Lead
-  - Principal
-  - VP
-  - Vice President
-  - Director
-  - Manager
-  - Head
-  - Chief
-  - Executive
-  - Partner
-  - MD
-  - President
-  - Chairman
-  - CFO
-  - COO
-  - CTO
-  - CEO
-  - Engineer
-  - Customer
-  - HR
-  - Marketing
-
+- VP
+- Vice President
+- Director
+- Executive
+- Branch
+- Manager
+- Relationship
+- Senior
+- CEO
+- Chief
+- CFO
+- COO
+- CRO
+- President
+- Head
+- Principal
+- AVP
+- Sr.
+- 总经理
+- 副总
+- 总监
+- 经理
+- 主管
+- 主任
+- 资深
+- 部長
+- 課長
 desired_gics:
-  - "40101010"  # Diversified Banks
-  - "40101015"  # Regional Banks
-  - "40201020"  # Diversified Financial Services
-  - "40201030"  # Multi-Sector Holdings
-  - "40201040"  # Specialized Finance
-  - "40201050"  # Commercial & Residential Mortgage Finance
-  - "40201060"  # Transaction & Payment Processing Services
-  - "40202010"  # Consumer Finance
-  - "40203010"  # Asset Management & Custody Banks
-  - "40203020"  # Investment Banking & Brokerage
-  - "40203030"  # Diversified Capital Markets
-  - "40203040"  # Financial Exchanges & Data
-  - "40204010"  # Mortgage REITs
-  - "60101010"  # Diversified REITs
-  - "60102510"  # Industrial REITs
-  - "60103010"  # Hotel & Resort REITs
-  - "60104010"  # Office REITs
-  - "60105010"  # Health Care REITs
-  - "60106010"  # Multi-Family Residential REITs
-  - "60106020"  # Single-Family Residential REITs
-  - "60107010"  # Retail REITs
-  - "60108010"  # Other Specialized REITs
-  - "60108020"  # Self-Storage REITs
-  - "60108030"  # Telecom Tower REITs
-  - "60108040"  # Timber REITs
-  - "60108050"  # Data Center REITs
-  - "20202020"  # Research & Consulting Services
-
+- '40101010'
+- '40101015'
+- '40201020'
+- '40201030'
+- '40201040'
+- '40201050'
+- '40201060'
+- '40202010'
+- '40203010'
+- '40203020'
+- '40203030'
+- '40203040'
+- '40204010'
+- '60101010'
+- '60102510'
+- '60103010'
+- '60104010'
+- '60105010'
+- '60106010'
+- '60106020'
 rejected_gics:
-  - "40301020"  # Life & Health Insurance
-  - "40301010"  # Insurance Brokers
-  - "40301030"  # Multi-line Insurance
-  - "40301040"  # Property & Casualty Insurance
-  - "40301050"  # Reinsurance
-
-candidate:
-  resume_path: "resume.txt"
-  profile_path: "profile.txt"
-
+- '40301020'
+- '40301010'
+- '40301030'
+- '40301040'
+- '40301050'
 notifications:
   enabled: true
   channel: telegram
   notify_only_new: true
+scheduler:
+  interval_hours: 2.0
+  enabled: true

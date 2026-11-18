@@ -49,11 +49,16 @@ def load_config(config_path: str | None = None) -> dict:
         with open(path) as f:
             return yaml.safe_load(f)  # type: ignore[no-any-return]
 
+    logger.warning(
+        "No config.yaml found at %s — using DEFAULT config (HK 'intern' search). "
+        "Run `cp config.yaml.example config.yaml` to configure properly.",
+        path,
+    )
     # Default config
     return {
         "search": {"terms": ["intern"], "locations": ["Hong Kong"], "hours_old": 24, "results_per_term": 50},
         "scrapers": {"sites": ["linkedin"], "linkedin_fetch_description": True, "max_workers": 8},
-        "database": {"path": "data/jobs.db", "retention_days": 365},
+        "database": {"path": "data/jobs.db"},
         "desired_gics": [],
         "reject_words": [],
         "ai": {
@@ -88,24 +93,38 @@ def cmd_run(args: argparse.Namespace) -> int:
         logger.error(f"Config error: {e}")
         return 1
 
-    pipeline = Pipeline(
-        config,
-        validated,
-        no_ai=getattr(args, "no_ai", False),
-        dry_run=getattr(args, "dry_run", False),
-        backfill=getattr(args, "backfill", False),
-    )
     # Wrap the pipeline in RunTracker so each run records to the `runs` table
     # and any exception shows up in the dashboard. RunTracker.__exit__ writes
     # the error row automatically; we just log and return non-zero.
     db_path = _default_db_path()
     try:
-        with RunTracker(db_path):
-            pipeline.run()
+        with RunTracker(db_path) as tracker:
+            pipeline = Pipeline(
+                config,
+                validated,
+                no_ai=getattr(args, "no_ai", False),
+                dry_run=getattr(args, "dry_run", False),
+                backfill=getattr(args, "backfill", False),
+                tracker=tracker,
+            )
+            # Pass run_id so the pipeline opens a RunLogger (per-stage run_log
+            # events) and links every stored job to this run. Without it, CLI and
+            # UI-triggered runs record no events and leave jobs.run_id NULL.
+            pipeline.run(run_id=tracker.id)
     except Exception as e:
         logger.error(f"Pipeline failed: {e}")
-        return 1
-    return 0
+        rc = 1
+    else:
+        rc = 0
+
+    # Failure alerting: one Telegram ping per 3-run streak. Must run on the
+    # failure path too, which is why it sits after the try/except.
+    try:
+        from src.observability import maybe_send_failure_alert
+        maybe_send_failure_alert(db_path)
+    except Exception:  # noqa: BLE001 — alerting must never change the exit code
+        logger.exception("consecutive-failure check failed")
+    return rc
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -130,11 +149,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         ).fetchone()
 
         active_count = conn.execute(
-            "SELECT COUNT(*) FROM jobs WHERE status = 'active'"
+            "SELECT COUNT(*) FROM jobs WHERE status = 'approved'"
+        ).fetchone()[0]
+        unknown_count = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status = 'unknown'"
         ).fetchone()[0]
         rejected_count = conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE status = 'rejected'"
-        ).fetchone()[0]
+        ).fetchone()[0] 
         total_count = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         verdicts_count = conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
         decisions_count = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
@@ -160,7 +182,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "last_run": last_run_dict,
         "totals": {
             "jobs": total_count,
-            "active": active_count,
+            "approved": active_count,
+            "unknown": unknown_count,
             "rejected": rejected_count,
             "verdicts": verdicts_count,
             "decisions": decisions_count,
@@ -198,7 +221,8 @@ def _print_status_table(summary: dict) -> None:
     print()
     t = summary["totals"]
     print("Database totals:")
-    print(f"  jobs:          {t['jobs']}  (active={t['active']}, rejected={t['rejected']})")
+    print(f"  jobs:          {t['jobs']}  "
+          f"(approved={t['approved']}, unknown={t['unknown']}, rejected={t['rejected']})")
     print(f"  verdicts:      {t['verdicts']}")
     print(f"  decisions:     {t['decisions']}")
     print(f"  schema version: {summary['schema_version']}")
@@ -245,29 +269,6 @@ def cmd_migrate_schema(conn, args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_migrate_config_script() -> int:
-    """Invoke the scripts/migrate_config.py migration entrypoint."""
-    import importlib.util
-    import sys as _sys
-    from pathlib import Path as _Path
-
-    script = _Path(__file__).parent.parent / "scripts" / "migrate_config.py"
-    spec = importlib.util.spec_from_file_location("migrate_config", script)
-    if spec is None or spec.loader is None:
-        print(f"migrate_config script not found at {script}")
-        return 1
-    module = importlib.util.module_from_spec(spec)
-    _sys.modules["migrate_config"] = module
-    spec.loader.exec_module(module)
-    # Run the script's main() (it reads sys.argv itself).
-    return module.main() or 0
-
-
-def cmd_migrate_config(args: argparse.Namespace) -> int:
-    """Run the config-migration script (split secrets to .env, create profile.yaml)."""
-    return _run_migrate_config_script()
-
-
 def cmd_replay(args: argparse.Namespace) -> int:
     """Re-classify a job or set of jobs. WIP — full impl in a later wave."""
     print(
@@ -277,21 +278,144 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
-    """Start the FastAPI browse/replay daemon (W8).
+def cmd_logs(args: argparse.Namespace) -> int:
+    """Print the event log for a pipeline run.
 
-    Always-on background daemon at 127.0.0.1:8185 by default. Single-user,
-    no auth (per Q&A decision). Browse jobs, replay classifications, view
-    run history — all from a minimal web UI.
+    Usage:
+      jobsearch logs <run_id>           # specific run
+      jobsearch logs --last              # most recent run
+      jobsearch logs --last --no-data    # hide the JSON `data` blob
+
+    Reads from the `run_log` table written by src/observability.RunLogger
+    and pretty-prints events ordered by elapsed_ms. Intended as a
+    zero-dependency alternative to opening the web UI when SSH'd in.
     """
+    import json as _json
+
+    db_path = getattr(args, "db_path", None) or _default_db_path()
+    if not Path(db_path).exists():
+        print(f"Database not found at {db_path}.")
+        return 1
+
+    if getattr(args, "last", False):
+        conn = sqlite3_connect_for_read(db_path)
+        try:
+            row = conn.execute("SELECT id FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            print("No runs in the database yet.")
+            return 1
+        run_id = row[0]
+        print(f"(showing latest run: {run_id})")
+    else:
+        run_id = args.run_id
+        if run_id is None:
+            print("Provide a run id, or pass --last.")
+            return 2
+
+    # Run summary first.
+    conn = sqlite3_connect_for_read(db_path)
+    try:
+        run_row = conn.execute(
+            "SELECT id, started_at, finished_at, jobs_scraped, jobs_new, "
+            "llm_calls_made, jobs_notified, jobs_rejected, jobs_uncertain, "
+            "scrape_ms, classify_ms, enrich_ms, notify_ms, error "
+            "FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if run_row is None:
+            print(f"Run {run_id} not found.")
+            return 1
+        (rid, started, finished, scraped, new, llm, notified, rejected,
+         uncertain, scrape_ms, classify_ms, enrich_ms, notify_ms, error) = run_row
+
+        def _ms(v):  # noqa: ANN001
+            if v is None:
+                return "—"
+            return f"{v}ms" if v < 1000 else f"{v/1000:.1f}s"
+
+        print(f"=== Run #{rid} ===")
+        print(f"  started:    {started}")
+        print(f"  finished:   {finished or '—'}")
+        print(f"  scraped:    {scraped}, new: {new}, llm: {llm}, "
+              f"notified: {notified}, rejected: {rejected}, uncertain: {uncertain}")
+        print(f"  stages:     scrape={_ms(scrape_ms)}, "
+              f"classify={_ms(classify_ms)}, enrich={_ms(enrich_ms)}, "
+              f"notify={_ms(notify_ms)}")
+        if error:
+            print(f"  ERROR:      {error}")
+        print(f"  events:     (listed below)")
+        print()
+
+        # Event log
+        events = conn.execute(
+            "SELECT elapsed_ms, type, stage, message, data "
+            "FROM run_log WHERE run_id = ? ORDER BY elapsed_ms",
+            (run_id,),
+        ).fetchall()
+
+        if not events:
+            print("  (no structured events were logged for this run)")
+            return 0
+
+        show_data = not getattr(args, "no_data", False)
+        for elapsed_ms, type_, stage, message, data in events:
+            elapsed = (
+                f"{elapsed_ms}ms"
+                if elapsed_ms < 1000
+                else f"{elapsed_ms/1000:.1f}s"
+            )
+            stage_str = f" [{stage}]" if stage else ""
+            line = f"  {elapsed:>8s}  {type_}{stage_str}  {message or ''}"
+            print(line)
+            if show_data and data:
+                # Indented compact JSON on the next line for readability.
+                try:
+                    parsed = _json.loads(data)
+                    rendered = _json.dumps(parsed, separators=(",", ":"))
+                    if len(rendered) > 200:
+                        rendered = rendered[:197] + "..."
+                    print(f"             ↳ {rendered}")
+                except (ValueError, TypeError):
+                    print(f"             ↳ {data[:200]}")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """DEPRECATED — use `cmd_daemon` (the `daemon` subcommand) instead."""
+    logger.warning("`serve` is deprecated; use `job-search daemon`. Aliasing.")
+    return cmd_daemon(args)
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    """Start the long-lived daemon (scheduler + web UI).
+
+    Runs under a single asyncio loop. The scheduler fires `Pipeline.run()` on
+    a clock-aligned cadence; the web UI is served by uvicorn from the same
+    process. Ctrl+C or SIGTERM shuts down cleanly.
+    """
+    import asyncio
+
+    config = load_config(args.config)
+
+    # Apply the testing-only interval override if present.
+    interval_seconds = getattr(args, "interval_seconds", None)
+    if interval_seconds is not None:
+        config.setdefault("scheduler", {})["interval_seconds"] = interval_seconds
+        config.setdefault("scheduler", {})["interval_hours"] = 0  # unused when interval_seconds is set
+
     host = getattr(args, "host", "127.0.0.1")
     port = getattr(args, "port", 8185)
-    # Lazy import so the serve dependency isn't required for the rest of the CLI.
-    from src.serve import run_server
 
-    print(f"Starting browse/replay daemon at http://{host}:{port}")
+    print(f"Starting daemon at http://{host}:{port}")
     print("Press Ctrl+C to stop.")
-    run_server(host=host, port=port)
+
+    from src.daemon import serve_daemon
+
+    asyncio.run(serve_daemon(host=host, port=port, config=config))
     return 0
 
 
@@ -360,17 +484,43 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_p = subparsers.add_parser("migrate", help="Run migrations")
     migrate_sub = migrate_p.add_subparsers(dest="migrate_command", metavar="WHAT")
     migrate_sub.add_parser("schema", help="Apply DB schema migrations (idempotent)")
-    migrate_config_p = migrate_sub.add_parser(
-        "config", help="Migrate config.yaml secrets to .env, create profile.yaml"
+
+    # --- logs (read-only view of run_log events) ---
+    logs_p = subparsers.add_parser(
+        "logs", help="Show structured events for a pipeline run"
     )
-    migrate_config_p.add_argument(
-        "--dry-run", action="store_true", help="Show what would change without writing"
+    logs_p.add_argument(
+        "run_id", type=int, nargs="?", default=None,
+        help="Run id to inspect. Pass --last to use the most recent run.",
+    )
+    logs_p.add_argument(
+        "--last", action="store_true",
+        help="Show the most recent run (overrides run_id positional).",
+    )
+    logs_p.add_argument(
+        "--no-data", action="store_true",
+        help="Hide the JSON `data` blob in each event row.",
     )
 
-    # --- serve (stub for W8) ---
-    serve_p = subparsers.add_parser(
-        "serve", help="Start FastAPI browse/replay daemon (WIP)"
+    # --- daemon (long-lived scheduler + web UI) ---
+    daemon_p = subparsers.add_parser(
+        "daemon", help="Start the long-lived daemon (scheduler + web UI)"
     )
+    daemon_p.add_argument("--config", "-c", help="Config file path")
+    daemon_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    daemon_p.add_argument("--port", type=int, default=8185, help="Bind port (default: 8185)")
+    daemon_p.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=None,
+        help="Override scheduler interval to N seconds (testing only)",
+    )
+
+    # --- serve (DEPRECATED — aliases to daemon with a warning) ---
+    serve_p = subparsers.add_parser(
+        "serve", help="DEPRECATED — use `daemon` instead"
+    )
+    serve_p.add_argument("--config", "-c", help="Config file path")
     serve_p.add_argument("--host", default="127.0.0.1", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8185, help="Bind port")
 
@@ -379,7 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _dispatch_migrate(args: argparse.Namespace) -> int:
-    """Inner dispatcher for `migrate {schema|config}`."""
+    """Inner dispatcher for `migrate schema`."""
     sub = getattr(args, "migrate_command", None)
     if sub == "schema":
         db_path = _default_db_path()
@@ -388,9 +538,7 @@ def _dispatch_migrate(args: argparse.Namespace) -> int:
             return cmd_migrate_schema(conn, args)
         finally:
             conn.close()
-    if sub == "config":
-        return cmd_migrate_config(args)
-    print("migrate: must specify 'schema' or 'config' (try `jobsearch migrate --help`)")
+    print("migrate: must specify 'schema' (try `jobsearch migrate --help`)")
     return 2
 
 # Registry of subcommand handlers. Keys match args.command.
@@ -398,8 +546,10 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "run": cmd_run,
     "replay": cmd_replay,
     "status": cmd_status,
+    "logs": cmd_logs,
     "migrate": _dispatch_migrate,
     "serve": cmd_serve,
+    "daemon": cmd_daemon,
 }
 
 
@@ -429,7 +579,7 @@ def dispatch(
 
 def _is_subcommand(token: str) -> bool:
     """Return True if `token` is a known subcommand name (for back-compat routing)."""
-    return token in {"run", "replay", "status", "migrate", "serve"}
+    return token in {"run", "replay", "status", "logs", "migrate", "serve", "daemon"}
 
 
 def _parse_with_back_compat(argv: list[str]) -> argparse.Namespace:

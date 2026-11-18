@@ -128,3 +128,6 @@ logs/*.log
 
 # Local config overrides
 config/local.yaml
+
+# OpenCode session notes (kept readable to OpenCode via .ignore)
+.slim/deepwork/

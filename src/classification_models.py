@@ -34,6 +34,12 @@ _MAYBE_RECOVERY_CONFIDENCE = 0.6
 # the orchestrator should run additional passes (4-5). Per v0.1 §6.3.
 _ESCALATION_THRESHOLD = 0.5
 
+# Threshold for the "role_relevant unanimous but fit absent" fallback path.
+# When every pass says role_relevant=true, mean fit_confidence above this
+# → notify (the user wants these). Below this → uncertain (still surface
+# for review). 0.7 matches the prompt's "borderline" ceiling.
+_ROLE_RELEVANT_NOTIFY_THRESHOLD = 0.7
+
 
 class Verdict(BaseModel):
     """One LLM classification pass result for a single job.
@@ -139,6 +145,19 @@ def _majority_or_highest_confidence(
     return leaders[0]
 
 
+def _aggregate_role_relevant(verdicts: list[Verdict]) -> bool | None:
+    """Aggregate role_relevant across verdicts.
+
+    Returns True only if all non-None values are True.
+    Returns False if any non-None value is False.
+    Returns None if all values are None.
+    """
+    vals = [v.role_relevant for v in verdicts if v.role_relevant is not None]
+    if not vals:
+        return None
+    return all(vals)
+
+
 def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
     """Aggregate N classification verdicts into one Decision.
 
@@ -185,10 +204,35 @@ def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
             outcome=outcome,
             aggregated_fit=unanimous,
             aggregated_gics_code=_majority_or_highest_confidence(verdicts, "gics_code"),  # type: ignore[arg-type]
-            aggregated_role_relevant=all(
-                v.role_relevant for v in verdicts if v.role_relevant is not None
-            ) or None,
+            aggregated_role_relevant=_aggregate_role_relevant(verdicts),
             confidence=sum(v.fit_confidence or 0.0 for v in verdicts) / n,
+            num_passes=n,
+        )
+
+    # Fit is absent on all passes (current LLM prompt returns role_relevant
+    # instead of fit). Fall back to role_relevant as the decision signal:
+    #   all False              → reject  (role is not finance-relevant)
+    #   all True + mean conf≥0.7 → notify  (unanimously relevant AND sure)
+    #   all True + mean conf<0.7 → uncertain (unanimously relevant but unsure)
+    #   mixed/None             → uncertain (can't decide, surface for review)
+    if not fits:
+        role_vals = [v.role_relevant for v in verdicts if v.role_relevant is not None]
+        mean_conf = sum(v.fit_confidence or 0.0 for v in verdicts) / n
+        if role_vals and len(set(role_vals)) == 1:
+            if role_vals[0] is False:
+                outcome = "reject"
+            elif mean_conf >= _ROLE_RELEVANT_NOTIFY_THRESHOLD:
+                outcome = "notify"
+            else:
+                outcome = "uncertain"
+        else:
+            outcome = "uncertain"
+        return Decision(
+            outcome=outcome,
+            aggregated_fit=None,
+            aggregated_gics_code=_majority_or_highest_confidence(verdicts, "gics_code"),  # type: ignore[arg-type]
+            aggregated_role_relevant=_aggregate_role_relevant(verdicts),
+            confidence=mean_conf,
             num_passes=n,
         )
 
@@ -216,9 +260,7 @@ def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
         outcome=outcome,
         aggregated_fit=_majority_or_highest_confidence(verdicts, "fit"),  # type: ignore[arg-type]
         aggregated_gics_code=_majority_or_highest_confidence(verdicts, "gics_code"),  # type: ignore[arg-type]
-        aggregated_role_relevant=all(
-            v.role_relevant for v in verdicts if v.role_relevant is not None
-        ) or None,
+        aggregated_role_relevant=_aggregate_role_relevant(verdicts),
         confidence=sum(v.fit_confidence or 0.0 for v in verdicts) / n,
         num_passes=n,
         escalated=(outcome == "escalate"),

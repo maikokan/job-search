@@ -2,45 +2,49 @@
 import datetime
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from src.http_retry import _request_with_retry
+
 logger = logging.getLogger(__name__)
 
 
+def _escape_html(text: str) -> str:
+    """Escape HTML special characters for Telegram parse_mode=HTML."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def load_telegram_creds() -> tuple[str, str]:
-    """Read bot token and chat ID from config or environment."""
-    # Try reading from .env in the app directory first
-    env_path = Path(__file__).parent.parent / '.env'
-    if env_path.exists():
-        env = {}
-        for line in env_path.read_text().splitlines():
-            if '=' in line and not line.strip().startswith('#'):
-                k, v = line.split('=', 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
-        token = env.get('TELEGRAM_BOT_TOKEN', '')
-        chat_id = env.get('TELEGRAM_CRON_CHANNEL', '')
-        if token and chat_id:
-            return token, chat_id
+    """Read bot token and chat ID from environment variables.
 
-    # Fallback to home directory
-    home_env = Path.home() / '.hermes' / '.env'
-    if home_env.exists():
-        env = {}
-        for line in home_env.read_text().splitlines():
-            if '=' in line and not line.strip().startswith('#'):
-                k, v = line.split('=', 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
-        return env.get('TELEGRAM_BOT_TOKEN', ''), env.get('TELEGRAM_CRON_CHANNEL', '')
-
-    return '', ''
+    CLI entry point calls load_dotenv() before importing this module,
+    so .env values are already in os.environ.
+    """
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CRON_CHANNEL", "")
+    if not token or not chat_id:
+        raise RuntimeError(
+            "TELEGRAM_BOT_TOKEN and TELEGRAM_CRON_CHANNEL must be set in env/.env"
+        )
+    return token, chat_id
 
 
 def clean_desc(text: str) -> str:
-    """Strip markdown/HTML, truncate."""
+    """Strip markdown/HTML, truncate.
+
+    Note: this function strips obvious markdown and HTML syntax from the
+    description, then `format_job_message` re-escapes special chars via
+    `_escape_html` for Telegram's parse_mode=HTML. The double-pass is
+    intentional: the LLM-generated summary may contain literal '<', '>',
+    or '&' chars that need escaping for Telegram, even after markdown/HTML
+    has been stripped from the raw description. Do not 'simplify' by
+    removing either step.
+    """
     if not text:
         return ""
     text = re.sub(r'\*{1,3}', '', text)
@@ -54,10 +58,10 @@ def clean_desc(text: str) -> str:
 
 def format_job_message(job: dict) -> str:
     """Build a single job's Telegram message."""
-    company = job.get('company', 'Unknown')
-    title = job.get('title', 'Unknown')
-    location = job.get('location', '')
-    desc = job.get('summary') or clean_desc(job.get('description', ''))
+    company = _escape_html(str(job.get('company', 'Unknown')))
+    title = _escape_html(str(job.get('title', 'Unknown')))
+    location = _escape_html(str(job.get('location', '')))
+    desc = _escape_html(job.get('summary') or clean_desc(job.get('description', '')))
     url = job.get('url', '')
 
     lines = [f"<b>{company}</b>"]
@@ -89,7 +93,38 @@ def split_into_batches(messages: list[str], limit: int = 4000) -> list[str]:
     return batches
 
 
-def notify_telegram(enriched_jobs: list[dict]) -> bool:
+def send_alert(text: str) -> bool:
+    """Send one operational alert message to the configured chat.
+
+    Used by `observability.maybe_send_failure_alert`. Returns False (never
+    raises) when credentials are missing or the send fails, so a broken
+    alert path can never take down a run.
+    """
+    try:
+        token, chat_id = load_telegram_creds()
+    except RuntimeError as e:
+        logger.warning("Telegram: cannot send alert — %s", e)
+        return False
+
+    data = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": "true",
+    }).encode()
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=data, method="POST",
+        )
+        _request_with_retry(req, timeout=15, logger=logger)
+        return True
+    except Exception as e:  # noqa: BLE001 — alerting must never break a run
+        logger.warning("Telegram: alert send failed: %s", e)
+        return False
+
+
+def notify_telegram(enriched_jobs: list[dict], runlog=None) -> bool:
     """Send enriched jobs to Telegram. Returns True on success."""
     token, chat_id = load_telegram_creds()
     if not token or not chat_id:
@@ -114,26 +149,32 @@ def notify_telegram(enriched_jobs: list[dict]) -> bool:
             "disable_web_page_preview": "true",
         }).encode()
 
-        for attempt in range(3):
-            try:
-                req = urllib.request.Request(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    data=data, method="POST"
-                )
-                urllib.request.urlopen(req, timeout=15)
-                break
-            except urllib.request.HTTPError as e:
-                if e.code == 429 and attempt < 2:
-                    time.sleep(2 ** (attempt + 1))
-                    continue
-                logger.error(f"Telegram error: {e}")
-                return False
-            except Exception as e:
-                if attempt < 2:
-                    time.sleep(2)
-                    continue
-                logger.error(f"Telegram error: {e}")
-                return False
+        batch_t0 = time.monotonic()
+        try:
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=data, method="POST"
+            )
+            _request_with_retry(req, timeout=15, logger=logger)
+            if runlog:
+                runlog.event("notify.batch", stage="notify",
+                             batch_index=i, batch_size=len(batch.split('\n')),
+                             duration_ms=int((time.monotonic() - batch_t0) * 1000),
+                             parse_mode="HTML", status="success")
+        except urllib.request.HTTPError as e:
+            logger.error("Telegram error: %s (HTTP %d)", type(e).__name__, e.code)
+            if runlog:
+                runlog.event("notify.batch", stage="notify",
+                             batch_index=i, duration_ms=int((time.monotonic() - batch_t0) * 1000),
+                             status="error", error=str(e))
+            return False
+        except Exception as e:
+            logger.error("Telegram error: %s", type(e).__name__)
+            if runlog:
+                runlog.event("notify.batch", stage="notify",
+                             batch_index=i, duration_ms=int((time.monotonic() - batch_t0) * 1000),
+                             status="error", error=str(e))
+            return False
 
     return True
 
@@ -187,9 +228,9 @@ def format_unknown_digest(jobs: list[dict]) -> str:
 
     lines = [f"<b>{len(jobs)} UNKNOWN jobs</b> (could not classify GICS)\n"]
     for j in jobs[:50]:  # cap at 50 to stay under Telegram's 4096 char limit
-        company = j.get("company") or "Unknown"
-        title = j.get("title") or "Unknown"
-        location = j.get("location") or ""
+        company = _escape_html(str(j.get("company") or "Unknown"))
+        title = _escape_html(str(j.get("title") or "Unknown"))
+        location = _escape_html(str(j.get("location") or ""))
         scraped_at = (j.get("scraped_at") or "")[:10] or "?"
         loc_part = f" — {location}" if location else ""
         lines.append(f"• <code>{company}</code> — {title}{loc_part} ({scraped_at})")
@@ -218,7 +259,7 @@ def notify_unknowns_digest(unknown_jobs: list[dict], *, force: bool = False) -> 
         return False
 
     state = _load_unknown_digest_state()
-    if not force and _already_sent_today(state):
+    if not force and state is not None and _already_sent_today(state):
         logger.info(
             f"Telegram unknown digest: already sent today "
             f"({state.get('count', '?')} jobs in last digest), skipping "
@@ -234,26 +275,18 @@ def notify_unknowns_digest(unknown_jobs: list[dict], *, force: bool = False) -> 
         "disable_web_page_preview": "true",
     }).encode()
 
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                data=data, method="POST",
-            )
-            urllib.request.urlopen(req, timeout=15)
-            break
-        except urllib.request.HTTPError as e:
-            if e.code == 429 and attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-            logger.error(f"Telegram unknown digest error: {e}")
-            return False
-        except Exception as e:
-            if attempt < 2:
-                time.sleep(2)
-                continue
-            logger.error(f"Telegram unknown digest error: {e}")
-            return False
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=data, method="POST",
+        )
+        _request_with_retry(req, timeout=15, logger=logger)
+    except urllib.request.HTTPError as e:
+        logger.error("Telegram unknown digest error: %s (HTTP %d)", type(e).__name__, e.code)
+        return False
+    except Exception as e:
+        logger.error("Telegram unknown digest error: %s", type(e).__name__)
+        return False
 
     _save_unknown_digest_state(
         datetime.datetime.now().isoformat(timespec="seconds"),

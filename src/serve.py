@@ -7,7 +7,7 @@ replaying jobs. Always-on background daemon at 127.0.0.1:8185
 (single-user, no auth per Q&A decision).
 
 Endpoints:
-  GET  /                  HTML index of active jobs
+  GET  /                  HTML index of jobs (all statuses)
   GET  /jobs              HTML list (filterable via ?status=)
   GET  /jobs/{id}         Job detail with all verdicts + replay button
   POST /jobs/{id}/replay  Trigger re-classification (stub for W8, full impl later)
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import html
 import logging
 import os
 import signal
@@ -83,8 +84,24 @@ def _row_to_verdict(row: tuple) -> dict:
         "reasoning": row[10],
         "prompt_version": row[13],
         "model": row[14],
-        "created_at": row[16],
+        "created_at": row[17],
     }
+
+
+def _error_title(error: object) -> str:
+    """First line of a run error, escaped for an HTML attribute or text node.
+
+    `runs.error` holds a multi-line traceback (see RunTracker.__exit__). The
+    run pages render it into a `title=` attribute with Jinja autoescape OFF,
+    so a frame like `File "<string>", line 1` would break out of the attribute
+    and inject markup. Keep the first line only and escape it.
+    """
+    if not error:
+        return ""
+    first = str(error).split("\n", 1)[0]
+    if len(first) > 300:
+        first = first[:297] + "..."
+    return html.escape(first, quote=True)
 
 
 def _format_datetime(dt_str: str | None, *, pretty: bool = True) -> str:
@@ -93,6 +110,8 @@ def _format_datetime(dt_str: str | None, *, pretty: bool = True) -> str:
     "2024-06-01T10:30:00.000000" → "2024-06-01 10:30" (pretty)
     None → "—"
     """
+    if not isinstance(dt_str, str):
+        return "—"
     if not dt_str:
         return "—"
     dt_str = dt_str.replace("T", " ")
@@ -101,6 +120,16 @@ def _format_datetime(dt_str: str | None, *, pretty: bool = True) -> str:
     if pretty and len(dt_str) > 16:
         dt_str = dt_str[:16]
     return dt_str
+
+
+_JOB_STATUSES = ("approved", "rejected", "unknown")
+
+
+def _normalize_status_filter(status: str | None) -> str | None:
+    """Map the legacy `active` status (renamed to `approved` in schema v3)."""
+    if status == "active":
+        return "approved"
+    return status
 
 
 def _query_jobs(
@@ -174,6 +203,7 @@ def _query_verdicts_for_job(db_path: str, job_id_str: str) -> list[dict]:
 
 def _query_runs(db_path: str, limit: int = 50) -> list[dict]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "SELECT id, started_at, finished_at, scrape_ms, classify_ms, "
@@ -190,6 +220,7 @@ def _query_runs(db_path: str, limit: int = 50) -> list[dict]:
 
 def _query_last_run(db_path: str) -> dict | None:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "SELECT id, started_at, finished_at, jobs_scraped, jobs_new, "
@@ -611,6 +642,21 @@ main.main h1:first-child { margin-top: 0; }
 .badge.ok    { background: rgba(52,199,89,0.12); color: var(--green); border-color: rgba(52,199,89,0.35); }
 .badge.error { background: rgba(255,90,95,0.12); color: var(--red);   border-color: rgba(255,90,95,0.35); }
 
+/* Filter bar -------------------------------------------------------- */
+.filter-bar {
+  display: flex; gap: 0.4rem; margin-bottom: 0.75rem; flex-wrap: wrap;
+  align-items: center;
+}
+.filter-pill {
+  padding: 0.35rem 0.9rem; border-radius: 999px; font-size: 0.85rem;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+}
+.filter-pill:hover { background: var(--panel); text-decoration: none; }
+.filter-pill.active {
+  background: var(--accent); border-color: var(--accent); color: white;
+}
+.list-count { color: var(--text-dim); font-size: 0.85rem; margin: 0 0 0.75rem; }
+
 /* Tables ------------------------------------------------------------ */
 table {
   border-collapse: collapse; width: 100%;
@@ -827,7 +873,7 @@ _INDEX_HTML = """\
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Job Search — Active Jobs</title>
+  <title>Job Search — Jobs</title>
   <style>{{ page_style|safe }}</style>
 </head>
 <body>
@@ -836,9 +882,13 @@ _INDEX_HTML = """\
     <h1>Jobs</h1>
     <div class="filter-bar">
       <a href="/" class="filter-pill {% if not current_status %}active{% endif %}">All</a>
-      <a href="/jobs?status=active" class="filter-pill {% if current_status == 'active' %}active{% endif %}">Active</a>
+      <a href="/jobs?status=approved" class="filter-pill {% if current_status == 'approved' %}active{% endif %}">Approved</a>
       <a href="/jobs?status=rejected" class="filter-pill {% if current_status == 'rejected' %}active{% endif %}">Rejected</a>
+      <a href="/jobs?status=unknown" class="filter-pill {% if current_status == 'unknown' %}active{% endif %}">Unknown</a>
     </div>
+    {% if jobs_total %}
+    <p class="list-count">Showing {{ jobs|length }} of {{ jobs_total }} jobs{% if current_status %} with status <strong>{{ current_status }}</strong>{% endif %}.</p>
+    {% endif %}
     {% if jobs %}
     <table>
       <thead>
@@ -850,7 +900,7 @@ _INDEX_HTML = """\
           <td><a class="title-cell" href="/jobs/{{ j.id }}" title="{{ j.title or '(untitled)' }}">{{ j.title or '(untitled)' }}</a></td>
           <td>{{ j.company or '—' }}</td>
           <td>{{ j.location or '—' }}</td>
-          <td><span class="badge {% if j.status == 'active' %}green{% elif j.status == 'rejected' %}red{% else %}blue{% endif %}">{{ j.status }}</span></td>
+          <td><span class="badge {% if j.status == 'approved' %}green{% elif j.status == 'rejected' %}red{% elif j.status == 'unknown' %}amber{% else %}blue{% endif %}">{{ j.status }}</span></td>
           <td>{{ format_dt(j.scraped_at) }}</td>
         </tr>
         {% endfor %}
@@ -859,8 +909,13 @@ _INDEX_HTML = """\
     {% else %}
     <div class="empty-state">
       <span class="icon" aria-hidden="true">📭</span>
+      {% if jobs_total %}
+      <div>No jobs match this filter.</div>
+      <div class="hint"><a href="/">Show all jobs</a></div>
+      {% else %}
       <div>No jobs yet.</div>
       <div class="hint">Hit <code>Run now</code> in the sidebar — or run <code>jobsearch run</code> from the shell.</div>
+      {% endif %}
     </div>
     {% endif %}
   </main>
@@ -941,7 +996,7 @@ _RUNS_HTML = """\
           <td>{{ format_dt(r.started_at) }}</td>
           <td>
             {% if r.error %}
-              <span class="badge error" title="{{ r.error }}">error</span>
+              <span class="badge error" title="{{ error_title(r.error) }}">error</span>
             {% elif r.finished_at %}
               <span class="badge ok">ok</span>
             {% else %}
@@ -998,7 +1053,7 @@ _UI_HTML = """\
       <div class="card"><h3>Uncertain</h3><div class="value red">{% if last_run %}{{ last_run.jobs_uncertain or 0 }}{% else %}—{% endif %}</div></div>
     </div>
     {% if error %}
-    <div class="bad">Last run had an error: {{ error }}</div>
+    <div class="bad">Last run had an error: {{ error_title(error) }}</div>
     {% endif %}
     {% if last_run %}
     <h2>Recent Runs</h2>
@@ -1013,7 +1068,7 @@ _UI_HTML = """\
           <td>{{ format_dt(r.started_at) }}</td>
           <td>
             {% if r.error %}
-              <span class="badge error" title="{{ r.error }}">error</span>
+              <span class="badge error" title="{{ error_title(r.error) }}">error</span>
             {% elif r.finished_at %}
               <span class="badge ok">ok</span>
             {% else %}
@@ -1420,6 +1475,7 @@ def _render_index(
         page_style=_PAGE_STYLE,
         sidebar=_render_sidebar(active_page, is_running, jobs_total),
         current_status=current_status,
+        jobs_total=jobs_total,
     )
     return HTMLResponse(html)
 
@@ -1460,6 +1516,7 @@ def _render_runs(
     html = tpl.render(
         runs=runs,
         format_dt=_format_datetime,
+        error_title=_error_title,
         _calc_duration=_calc_duration,
         page_style=_PAGE_STYLE,
         sidebar=_render_sidebar(active_page, is_running, jobs_total),
@@ -1486,6 +1543,7 @@ def _render_dashboard(
         format_dt=_format_datetime,
         _calc_duration=_calc_duration,
         error=last_run.get("error") if last_run else None,
+        error_title=_error_title,
         is_running=is_running,
         run_stage=run_stage,
         page_style=_PAGE_STYLE,
@@ -1579,23 +1637,30 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
         db = request.app.state.db_path
-        jobs = _query_jobs(db, status="active", limit=100)
+        # No status filter: the homepage lists every job in the DB, and the
+        # filter pills narrow it down. (Until v11 this queried status='active',
+        # a value the schema v3 migration renamed to 'approved' — so the page
+        # was silently empty.)
+        jobs = _query_jobs(db, status=None, limit=100)
         return _render_index(
             jobs,
             active_page="jobs",
             is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
+            current_status=None,
         )
 
     @app.get("/jobs", response_class=HTMLResponse)
     def jobs_list(request: Request, status: str | None = None) -> HTMLResponse:
         db = request.app.state.db_path
+        status = _normalize_status_filter(status)
         jobs = _query_jobs(db, status=status, limit=100)
         return _render_index(
             jobs,
             active_page="jobs",
             is_running=_is_run_alive(request),
             jobs_total=_query_jobs_total(db),
+            current_status=status,
         )
 
     @app.get("/jobs/{job_id_str}", response_class=HTMLResponse)
@@ -1873,7 +1938,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/jobs")
     def api_jobs(request: Request, status: str | None = None) -> JSONResponse:
-        jobs = _query_jobs(request.app.state.db_path, status=status, limit=200)
+        jobs = _query_jobs(
+            request.app.state.db_path,
+            status=_normalize_status_filter(status),
+            limit=200,
+        )
         return JSONResponse(jobs)
 
     @app.get("/api/runs")
@@ -1891,6 +1960,53 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "db_path": db,
                 "last_run": last,
                 "consecutive_failures": consecutive,
+            }
+        )
+
+    @app.get("/health")
+    def health(request: Request) -> JSONResponse:
+        db = request.app.state.db_path
+        schema_version = 0
+        last_run_id = None
+        last_run_error = None
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            # Each query is guarded on its own: a missing table in one
+            # probe must not blank out the other.
+            try:
+                row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+                if row and row[0] is not None:
+                    schema_version = int(row[0])
+            except sqlite3.Error:
+                schema_version = 0
+            try:
+                row = conn.execute(
+                    "SELECT id, error FROM runs ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    last_run_id = row[0]
+                    if row[1]:
+                        last_run_error = str(row[1]).split("\n", 1)[0]
+            except sqlite3.Error:
+                last_run_id = None
+                last_run_error = None
+        except sqlite3.Error:
+            # Unreadable/openable DB: report the defaults, never raise.
+            schema_version = 0
+            last_run_id = None
+            last_run_error = None
+        finally:
+            if conn is not None:
+                conn.close()
+        return JSONResponse(
+            {
+                "status": "ok",
+                "db_path": db,
+                "schema_version": schema_version,
+                "last_run_id": last_run_id,
+                "last_run_error": last_run_error,
+                "running": _is_run_alive(request),
             }
         )
 
