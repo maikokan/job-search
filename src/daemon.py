@@ -34,15 +34,17 @@ import signal
 import traceback
 import urllib.parse
 import urllib.request
-
-from src.http_retry import _request_with_retry
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
 import yaml
+from dotenv import load_dotenv
+
+from src.config import resolve_db_path
+from src.http_retry import _request_with_retry
+from src.run_lock import acquire_run_lock, run_lock_path
 
 # Already loaded by cli.py when run via `job-search`; idempotent when also called here.
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -76,19 +78,55 @@ class ConfigStore:
     a non-mutating snapshot.
     """
 
-    def __init__(self, config_path: Path) -> None:
-        self._path = config_path
+    def __init__(
+        self,
+        config_path: str | Path,
+        *,
+        db_path_override: str | None = None,
+    ) -> None:
+        self._path = Path(config_path)
+        self._db_path_override = db_path_override
         self._current: dict[str, Any] = {}
         self._last_loaded_mtime_ns: int = 0
+        self._last_attempt_mtime_ns: int | None = None
         self._recent_errors: list[str] = []
 
     @property
     def path(self) -> Path:
         return self._path
 
+    @property
+    def db_path_override(self) -> str | None:
+        return self._db_path_override
+
+    @property
+    def db_path(self) -> str:
+        """Resolved DB path for the current config (+ ``--db-path`` override)."""
+        return resolve_db_path(self._current, self._db_path_override)
+
     def peek(self) -> dict[str, Any]:
         """Return the last-good config dict without touching disk."""
         return self._current
+
+    def reload_if_changed(self) -> bool:
+        """Reload only when the file's mtime changed since the last attempt.
+
+        Used by the scheduler loop so scheduler.enabled / interval edits apply
+        without waiting for a run.  Returns True when a load was attempted
+        (successfully — failures are re-raised after the store recorded them).
+        A failed attempt is also remembered so a broken file does not spam
+        Telegram every loop iteration until it is edited again.
+        """
+        try:
+            mtime = self._path.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime == self._last_attempt_mtime_ns:
+            return False
+        if mtime is None and self._last_attempt_mtime_ns is None:
+            return False
+        self.load()
+        return True
 
     def load(self) -> dict[str, Any]:
         """Re-read config.yaml, validate, and atomically swap in.
@@ -98,6 +136,10 @@ class ConfigStore:
         Telegram, and re-raise. Callers should treat the raised exception
         as "skip this run, config is broken on disk".
         """
+        try:
+            self._last_attempt_mtime_ns = self._path.stat().st_mtime_ns
+        except OSError:
+            self._last_attempt_mtime_ns = None
         try:
             raw = self._path.read_text(encoding="utf-8")
             data = yaml.safe_load(raw)
@@ -134,7 +176,9 @@ class ConfigStore:
             raise ValueError(msg)
 
         try:
-            validated = validate_config(data, no_ai=False)
+            # Called for its validation side effect: a bad config must raise
+            # here so the last-good config is kept.
+            validate_config(data, no_ai=False)
         except ValueError as e:
             self._record_error(f"config.yaml validation failed: {e}")
             raise
@@ -186,24 +230,21 @@ class ConfigStore:
             )
             return
 
+        # Escape only the interpolated message; the surrounding Telegram HTML
+        # tags are authored constants and must not be escaped-then-unescaped
+        # (the old global replace turned user-supplied <b> text back into
+        # live markup).
+        import html
+
+        safe_message = html.escape(message, quote=False)
         text = (
             "<b>job-search daemon: config error</b>\n\n"
             "The on-disk config.yaml is invalid. The run was skipped and the "
             "last-good config is still in use.\n\n"
-            f"<pre>{message}</pre>\n\n"
+            f"<pre>{safe_message}</pre>\n\n"
             "Fix the file and the next scheduled run (or a manual /run) will "
             "pick it up automatically."
         )
-        # Defensive HTML escape for the message body — the validator's error
-        # text could in principle contain <, >, & if a user puts those in
-        # a string field.
-        text = (
-            text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        )
-        # Restore the tags we just escaped; the body content is already
-        # escaped above.
-        text = text.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
-        text = text.replace("&lt;pre&gt;", "<pre>").replace("&lt;/pre&gt;", "</pre>")
 
         data = urllib.parse.urlencode({
             "chat_id": chat_id,
@@ -241,16 +282,72 @@ class Scheduler:
 
     def __init__(self, config: dict[str, Any]) -> None:
         scheduler_cfg = config.get("scheduler", {}) or {}
-        self._interval_hours: float = float(scheduler_cfg.get("interval_hours", 4))
-        self._enabled: bool = bool(scheduler_cfg.get("enabled", True))
-        # For tests: if --interval-seconds was passed, we use a per-second cadence.
-        self._interval_seconds: float | None = scheduler_cfg.get("interval_seconds")
+        # A CLI --interval-seconds override (applied to the initial in-memory
+        # config by cmd_daemon) pins the per-second test cadence even when the
+        # scheduler later re-reads scheduler.* from config.yaml.
+        raw_override = (
+            scheduler_cfg.get("interval_seconds")
+            if isinstance(scheduler_cfg, dict)
+            else None
+        )
+        try:
+            self._interval_seconds_override: float | None = (
+                float(raw_override) if raw_override is not None else None
+            )
+        except (TypeError, ValueError):
+            self._interval_seconds_override = None
+
+        self._interval_hours: float = 4.0
+        self._enabled: bool = True
+        self._interval_seconds: float | None = self._interval_seconds_override
 
         self._run_in_flight: bool = False
         self._stop_requested: bool = False
         self._last_slot: datetime | None = None
         self._next_run_at: datetime | None = None
         self._current_future: asyncio.Future[None] | None = None
+        self.apply_config(config)
+
+    def apply_config(self, config: dict[str, Any]) -> bool:
+        """Apply live ``scheduler.*`` settings from a (re)loaded config.
+
+        Returns True when anything changed (caller can log/recompute slots).
+        Missing/invalid values fall back to the documented defaults instead of
+        crashing the scheduler loop.
+        """
+        raw = config.get("scheduler", {}) if isinstance(config, dict) else {}
+        scheduler_cfg = raw if isinstance(raw, dict) else {}
+
+        try:
+            new_interval = float(scheduler_cfg.get("interval_hours", 4))
+        except (TypeError, ValueError):
+            new_interval = 4.0
+        if new_interval < 0:
+            new_interval = 4.0
+
+        new_enabled = bool(scheduler_cfg.get("enabled", True))
+
+        if self._interval_seconds_override is not None:
+            new_seconds: float | None = self._interval_seconds_override
+        else:
+            raw_seconds = scheduler_cfg.get("interval_seconds")
+            if raw_seconds is None:
+                new_seconds = None
+            else:
+                try:
+                    new_seconds = float(raw_seconds)
+                except (TypeError, ValueError):
+                    new_seconds = None
+
+        changed = (
+            new_interval != self._interval_hours
+            or new_enabled != self._enabled
+            or new_seconds != self._interval_seconds
+        )
+        self._interval_hours = new_interval
+        self._enabled = new_enabled
+        self._interval_seconds = new_seconds
+        return changed
 
     # --- introspection -------------------------------------------------------
 
@@ -294,6 +391,10 @@ class Scheduler:
 
         now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         interval = self._interval_hours
+        if interval <= 0:
+            # Malformed/disabled cadence: don't divide by zero; fall back to
+            # the historical default interval.
+            interval = 4.0
         midnight = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
         seconds_since = (now_utc - midnight).total_seconds()
         # math.ceil so a slot at exactly 04:00:00 returns the NEXT slot
@@ -348,7 +449,11 @@ class Scheduler:
 # --- The sync callable that runs the pipeline -------------------------------
 
 
-def _make_sync_run(config_store: ConfigStore) -> Callable[[], None]:
+def _make_sync_run(
+    config_store: ConfigStore,
+    *,
+    db_path_override: str | None = None,
+) -> Callable[[], None]:
     """Build the sync callable used by both the scheduler and `/run`.
 
     Wrapped with `loop.run_in_executor` from `scheduler_loop` and from the
@@ -362,81 +467,169 @@ def _make_sync_run(config_store: ConfigStore) -> Callable[[], None]:
     `config_store.load()`. If the on-disk config is invalid we skip the
     run — the store keeps the last-good config and a Telegram ping has
     already been sent by `ConfigStore._record_error`.
+
+    The DB path comes from the freshly loaded config's ``database.path``
+    (plus any ``--db-path`` override), resolved the same way Pipeline,
+    RunTracker, the canary and failure alerting resolve it. The run also
+    takes the cross-process advisory run lock; if a CLI/manual run already
+    holds it, this scheduled slot is skipped without writing a run row.
     """
     from src.pipeline import Pipeline
 
-    # db_path is needed for RunTracker — pinned to the default location
-    # rather than the (possibly broken) in-config path, so a bad
-    # `database.path` in the new config can't lose our writer.
-    db_path = str(
-        Path(__file__).resolve().parent.parent / "data" / "jobs.db"
-    )
+    last_db_path: dict[str, str | None] = {"value": None}
+
+    def _record_failed_run(db_path: str, reason: str) -> None:
+        """Persist a failed run row and send the streak alert (best-effort)."""
+        try:
+            from src.observability import RunTracker
+
+            with RunTracker(db_path) as tracker:
+                tracker.error = reason
+        except Exception as tracker_err:  # noqa: BLE001
+            logger.error("Daemon: failed to record run error: %s", tracker_err)
+        try:
+            from src.observability import maybe_send_failure_alert
+
+            if maybe_send_failure_alert(db_path):
+                logger.warning("Daemon: consecutive-failure alert sent")
+        except Exception:
+            logger.exception("Daemon: consecutive-failure check failed")
 
     def _sync_run() -> None:
         logger.info("Daemon: pipeline run starting")
         try:
             config = config_store.load()
-        except (ValueError, OSError) as e:
+        except (ValueError, OSError, yaml.YAMLError) as e:
             # ConfigStore already logged + notified Telegram. Just record
-            # the skip in the run history so it shows up in the dashboard.
+            # the skip in the run history/streak for the last-good DB and
+            # surface the failure alert (broken YAML must not escape to the
+            # scheduler executor as a silent exception).
             logger.error("Daemon: skipping run due to config error: %s", e)
-            try:
-                from src.observability import RunTracker
-
-                with RunTracker(db_path) as tracker:
-                    # Reuse the existing error column — __exit__ will
-                    # persist it as a failed run so the dashboard shows
-                    # the skip with a clear message.
-                    tracker.error = f"config error: {e}"
-            except Exception as tracker_err:  # noqa: BLE001
-                logger.error("Daemon: RunTracker skip-record failed: %s", tracker_err)
-            return
-
-        from src.config import validate_config
-
-        try:
-            validated = validate_config(config, no_ai=False)
-        except ValueError as e:
-            # Schema-level validation slipped past ConfigStore.load (it
-            # already called validate_config). Defensive double-check.
-            logger.error("Daemon: config validation failed: %s", e)
-            return
-
-        # pipeline.run() opens its own connection via setup_database, which
-        # is idempotent. RunTracker writes its own row on exit (success or
-        # failure) via a separate connection, so daemon runs appear in the
-        # dashboard's run history.
-        from src.observability import RunTracker
-
-        try:
-            with RunTracker(db_path) as tracker:
-                # The RunLogger writes to run_log tied to the tracker's run_id.
-                # It's created inside pipeline.run() after the DB connection is
-                # established, so it shares the same connection as the pipeline.
-                pipeline = Pipeline(
-                    config=config,
-                    validated=validated,
-                    no_ai=False,
-                    dry_run=False,
-                    backfill=False,
-                    tracker=tracker,
+            db_path = resolve_db_path(config_store.peek(), db_path_override)
+            lock_path = run_lock_path(db_path)
+            lock = acquire_run_lock(lock_path)
+            if lock is None:
+                logger.warning(
+                    "Daemon: run lock busy for %s; skipping config-error record",
+                    db_path,
                 )
-                pipeline.run(run_id=tracker.id)
-        except Exception as e:  # noqa: BLE001 — we want to log everything
-            logger.error(f"Daemon: pipeline run failed: {e}")
-            logger.debug(traceback.format_exc())
-        else:
-            logger.info("Daemon: pipeline run finished")
+                return
+            try:
+                _record_failed_run(db_path, f"config error: {e}")
+            finally:
+                lock.release()
+            return
 
-        # Failure alerting (AGENTS.md W7): one Telegram ping per streak of
-        # CONSECUTIVE_FAILURE_THRESHOLD failed runs. `should_alert` existed
-        # but had no caller, so this alert never actually fired.
+        db_path = resolve_db_path(config, db_path_override)
+        # Make Pipeline use the exact same absolute path as RunTracker.
+        db_section = config.get("database")
+        if not isinstance(db_section, dict):
+            db_section = {}
+            config["database"] = db_section
+        db_section["path"] = db_path
+        prev_db = last_db_path["value"]
+        if prev_db is not None and prev_db != db_path:
+            logger.warning(
+                "Daemon: database.path changed from %s to %s; next run uses "
+                "the new DB (web UI stays bound to its startup DB until restart)",
+                prev_db,
+                db_path,
+            )
+        last_db_path["value"] = db_path
+
+        lock_path = run_lock_path(db_path)
+        lock = acquire_run_lock(lock_path)
+        if lock is None:
+            logger.warning(
+                "Daemon: another run already holds the lock for %s (%s); "
+                "skipping this scheduled slot",
+                db_path,
+                lock_path,
+            )
+            return
+
         try:
-            from src.observability import maybe_send_failure_alert
-            if maybe_send_failure_alert(db_path):
-                logger.warning("Daemon: consecutive-failure alert sent")
-        except Exception:  # noqa: BLE001 — alerting must never break the daemon
-            logger.exception("Daemon: consecutive-failure check failed")
+            from src.config import validate_config
+
+            try:
+                validated = validate_config(config, no_ai=False)
+            except ValueError as e:
+                # Schema-level validation slipped past ConfigStore.load (it
+                # already called validate_config). Defensive double-check.
+                logger.error("Daemon: config validation failed: %s", e)
+                _record_failed_run(db_path, f"config error: {e}")
+                return
+
+            # pipeline.run() opens its own connection via setup_database,
+            # which is idempotent. RunTracker writes its own row on exit
+            # (success or failure) via a separate connection, so daemon runs
+            # appear in the dashboard's run history.
+            from src.gics import model_canary
+            from src.observability import RunTracker, reconcile_orphan_runs
+
+            # A run killed without __exit__ leaves an unfinished row forever.
+            # Adopt anything older than the stale window before starting work.
+            try:
+                reconcile_orphan_runs(db_path)
+            except Exception:
+                logger.exception("Daemon: orphan-run reconciliation failed")
+
+            # Fail fast on an unusable model instead of spending a full run's
+            # LLM budget on empty answers. One 1024-token call per cycle.
+            model = str((config.get("ai") or {}).get("model") or "").strip()
+            endpoint = str(
+                (config.get("ai") or {}).get("endpoint")
+                or validated.ai_endpoint
+                or ""
+            ).strip()
+            if not model or not endpoint:
+                reason = (
+                    "config error: ai.model and ai.endpoint are both required "
+                    "when AI classification is enabled"
+                )
+                logger.error("Daemon: %s", reason)
+                _record_failed_run(db_path, reason)
+                return
+            try:
+                model_canary(model, validated.ai_api_key, endpoint)
+            except Exception as e:  # noqa: BLE001 — any canary failure is a skip
+                reason = f"model canary failed for {model}: {e}"
+                logger.error("Daemon: %s", reason)
+                _record_failed_run(db_path, reason)
+                return
+
+            try:
+                with RunTracker(db_path) as tracker:
+                    # The RunLogger writes to run_log tied to the tracker's
+                    # run_id. It's created inside pipeline.run() after the DB
+                    # connection is established, so it shares the same
+                    # connection as the pipeline.
+                    pipeline = Pipeline(
+                        config=config,
+                        validated=validated,
+                        no_ai=False,
+                        dry_run=False,
+                        backfill=False,
+                        tracker=tracker,
+                    )
+                    pipeline.run(run_id=tracker.id)
+            except Exception as e:  # noqa: BLE001 — we want to log everything
+                logger.error(f"Daemon: pipeline run failed: {e}")
+                logger.debug(traceback.format_exc())
+            else:
+                logger.info("Daemon: pipeline run finished")
+
+            # Failure alerting (AGENTS.md W7): one Telegram ping per streak of
+            # CONSECUTIVE_FAILURE_THRESHOLD failed runs.
+            try:
+                from src.observability import maybe_send_failure_alert
+
+                if maybe_send_failure_alert(db_path):
+                    logger.warning("Daemon: consecutive-failure alert sent")
+            except Exception:
+                logger.exception("Daemon: consecutive-failure check failed")
+        finally:
+            lock.release()
 
     return _sync_run
 
@@ -447,20 +640,28 @@ def _make_sync_run(config_store: ConfigStore) -> Callable[[], None]:
 async def scheduler_loop(
     scheduler: Scheduler,
     run_cb: Callable[[], None],
+    config_store: ConfigStore | None = None,
 ) -> None:
     """Async loop that fires `run_cb` on every scheduled slot.
 
     Behavior:
-      - Sleep until the next slot.
+      - Re-read config.yaml when its mtime changes and apply scheduler.*
+        updates via ``Scheduler.apply_config`` (enabled + interval), so
+        settings edits apply without restarting the daemon.  The CLI
+        ``--interval-seconds`` override is preserved.
+      - Sleep until the next slot, waking periodically to re-check config.
       - Claim the slot via `start_run()` (returns False if already running —
         we just skip and reschedule, which is the overlap-protection path).
       - Dispatch `run_cb` via `loop.run_in_executor(None, run_cb)` so the
-        event loop stays responsive.
+        event loop stays responsive.  `run_cb` itself skips (without writing
+        a run row) if its cross-process advisory run lock is held by a
+        manual/CLI run.
       - Call `finish_run()` after the executor returns (or is cancelled).
       - On `request_shutdown()`, exit cleanly.
     """
     loop = asyncio.get_running_loop()
     stop_event = _get_stop_event()
+    recheck_seconds = 5.0
     scheduler._next_run_at = scheduler.next_slot()
 
     if not scheduler.is_enabled():
@@ -469,12 +670,34 @@ async def scheduler_loop(
             f"Next slot (unused): {scheduler._next_run_at.isoformat()}"
         )
 
-    while not scheduler.is_stop_requested():
-        if not scheduler.is_enabled():
-            # Idle wait: re-check enabled state every 30s in case config is
-            # reloaded or a manual /run triggers `start_run()`.
+    while not scheduler.is_stop_requested() and not stop_event.is_set():
+        # Reconcile live scheduler settings at the top of every iteration.
+        if config_store is not None:
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=30)
+                reloaded = config_store.reload_if_changed()
+            except (ValueError, OSError, yaml.YAMLError) as e:
+                logger.error(
+                    "Scheduler: config reload failed; keeping last-good: %s", e
+                )
+                reloaded = False
+            if reloaded:
+                changed = scheduler.apply_config(config_store.peek())
+                if changed:
+                    logger.info(
+                        "Scheduler: schedule updated from config "
+                        "(enabled=%s, interval_hours=%s, interval_seconds=%s)",
+                        scheduler.is_enabled(),
+                        scheduler._interval_hours,
+                        scheduler._interval_seconds,
+                    )
+
+        if not scheduler.is_enabled():
+            # Idle wait: re-check enabled state periodically until config is
+            # reloaded or a manual /run triggers `start_run()`.
+            scheduler._next_run_at = None
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=recheck_seconds)
+                break
             except asyncio.TimeoutError:
                 pass
             continue
@@ -486,20 +709,50 @@ async def scheduler_loop(
         if scheduler.is_stop_requested():
             break
 
-        wait = (slot - now).total_seconds()
-        if wait > 0:
-            logger.info(f"Scheduler: next slot at {slot.isoformat()} (in {wait:.1f}s)")
-            try:
-                # We shield the stop-event wait so it isn't cancelled by the
-                # current-future cancellation path — it's a different concern.
-                await asyncio.wait_for(stop_event.wait(), timeout=wait)
-                # If we get here without TimeoutError, the stop event fired.
+        # Wait in short slices so config edits are noticed before the slot.
+        schedule_changed = False
+        while not scheduler.is_stop_requested() and not stop_event.is_set():
+            now = datetime.now(timezone.utc)
+            if now >= slot:
                 break
-            except asyncio.TimeoutError:
-                pass
+            wait = (slot - now).total_seconds()
+            timeout = min(max(wait, 0.0), recheck_seconds)
+            if timeout > 0:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+                    break  # stop event fired
+                except asyncio.TimeoutError:
+                    pass
+            if config_store is not None:
+                try:
+                    reloaded = config_store.reload_if_changed()
+                except (ValueError, OSError, yaml.YAMLError) as e:
+                    logger.error(
+                        "Scheduler: config reload failed; keeping last-good: %s", e
+                    )
+                    reloaded = False
+                if reloaded:
+                    changed = scheduler.apply_config(config_store.peek())
+                    if changed:
+                        logger.info(
+                            "Scheduler: schedule updated from config "
+                            "(enabled=%s, interval_hours=%s, interval_seconds=%s)",
+                            scheduler.is_enabled(),
+                            scheduler._interval_hours,
+                            scheduler._interval_seconds,
+                        )
+                        schedule_changed = True
+                        break
 
-        if scheduler.is_stop_requested():
+        if scheduler.is_stop_requested() or stop_event.is_set():
             break
+        if schedule_changed:
+            # Recompute the next slot from the updated scheduler config.
+            continue
+        if datetime.now(timezone.utc) < slot:
+            # Only possible if stop_event wasn't set and timer woke early;
+            # loop around and wait the remainder.
+            continue
 
         # Claim the slot. If a run is already in flight, skip this slot.
         if not scheduler.start_run():
@@ -534,10 +787,19 @@ async def serve_daemon(
     host: str = "127.0.0.1",
     port: int = 8185,
     config: dict[str, Any] | None = None,
+    *,
+    config_path: str | Path | None = None,
+    db_path: str | None = None,
 ) -> None:
     """Start the FastAPI app + scheduler under a single asyncio loop.
 
     Blocks until SIGINT/SIGTERM. Returns cleanly on either signal.
+
+    ``config_path`` pins the daemon's ConfigStore (and the web UI's config
+    edits/manual-run child) to the CLI's ``--config`` file instead of always
+    using ``<project_root>/config.yaml``.  ``db_path`` is the ``--db-path``
+    override; without it the DB path comes from ``database.path`` in the
+    loaded config (resolved against the project root, matching Pipeline).
     """
     if config is None:
         config = {}
@@ -549,48 +811,60 @@ async def serve_daemon(
     from src.db import apply_v2_migrations, setup_database
     from src.serve import create_app
 
-    # 1. Make sure the DB exists + has the v2 schema before anything else.
-    db_path = str(
-        Path(__file__).resolve().parent.parent
-        / config.get("database", {}).get("path", "data/jobs.db")
+    # ConfigStore owns the live config dict and reloads config.yaml at the
+    # start of every run. The store is the source of truth for both the
+    # scheduler and the /run endpoint, so an edit to config.yaml takes effect
+    # on the next run with no daemon restart required.
+    resolved_config_path = (
+        Path(config_path).expanduser().resolve()
+        if config_path is not None
+        else Path(__file__).resolve().parent.parent / "config.yaml"
     )
-    try:
-        conn = setup_database(db_path)
-        apply_v2_migrations(conn)
-        conn.close()
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Daemon: DB setup failed: {e}")
-        # Continue — web UI still useful for inspecting what we have.
-
-    # 2. Build the FastAPI app and stash the scheduler on its state.
-    app = create_app(db_path=db_path)
-    scheduler = Scheduler(config)
-
-    # ConfigStore owns the live config dict and reloads config.yaml at
-    # the start of every run. The store is the source of truth for both
-    # the scheduler and the /run endpoint, so an edit to config.yaml
-    # takes effect on the next run with no daemon restart required.
-    config_path = Path(__file__).resolve().parent.parent / "config.yaml"
-    config_store = ConfigStore(config_path)
-    # Best-effort initial load so the in-memory copy matches disk on
-    # startup. If the on-disk file is bad at boot, the daemon still
-    # starts (web UI works) and the operator gets a Telegram ping on
-    # the first scheduled run that fails.
+    config_store = ConfigStore(resolved_config_path, db_path_override=db_path)
+    # Best-effort initial load so the in-memory copy matches disk on startup.
+    # If the on-disk file is bad at boot (including broken YAML), the daemon
+    # still starts (web UI works) and the operator gets a Telegram ping; the
+    # first scheduled run records the failed run + failure alert.
     try:
         config_store.load()
-    except (ValueError, OSError) as e:
+    except (ValueError, OSError, yaml.YAMLError) as e:
         logger.error(
             "Daemon: initial config load failed: %s — daemon will keep "
             "running and retry on every run",
             e,
         )
 
+    initial_config = config if config else config_store.peek()
+    resolved_db = resolve_db_path(initial_config, db_path)
+
+    # 1. Make sure the DB exists + has the v2 schema before anything else.
+    try:
+        conn = setup_database(resolved_db)
+        apply_v2_migrations(conn)
+        conn.close()
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"Daemon: DB setup failed: {e}")
+        # Continue — web UI still useful for inspecting what we have.
+
+    # A previous daemon may have been killed mid-run. At startup no run of
+    # ours can be in flight, so adopt every unfinished row as interrupted.
+    try:
+        from src.observability import reconcile_orphan_runs
+        reconcile_orphan_runs(resolved_db, max_age_minutes=None)
+    except Exception:
+        logger.exception("Daemon: startup orphan-run reconciliation failed")
+
+    # 2. Build the FastAPI app and stash the scheduler on its state.
+    app = create_app(db_path=resolved_db, config_path=config_store.path)
+    scheduler = Scheduler(initial_config)
+
     app.state.scheduler = scheduler
-    app.state._config_store = config_store  # /run endpoint reads this
+    app.state._config_store = config_store  # kept for future routes; /run does not read it
 
     # 3. Build the sync pipeline callable (one per daemon lifetime). The
-    # callable re-reads config on every invocation via the store.
-    run_cb = _make_sync_run(config_store)
+    # callable re-reads config on every invocation via the store and resolves
+    # the DB path from that config (+ --db-path override).
+    run_cb = _make_sync_run(config_store, db_path_override=db_path)
 
     # 4. Wire signal handlers on the running loop.
     loop = asyncio.get_running_loop()
@@ -619,7 +893,7 @@ async def serve_daemon(
     uvicorn_server = uvicorn.Server(uconfig)
 
     scheduler_task = asyncio.create_task(
-        scheduler_loop(scheduler, run_cb),
+        scheduler_loop(scheduler, run_cb, config_store=config_store),
         name="job-search-scheduler",
     )
 
@@ -628,7 +902,7 @@ async def serve_daemon(
     logger.info(f"Daemon: serving on http://{host}:{port}")
 
     # Wait for either uvicorn to exit or for a shutdown signal.
-    done, pending = await asyncio.wait(
+    _done, pending = await asyncio.wait(
         [
             serve_task,
             scheduler_task,

@@ -1,0 +1,169 @@
+{% extends "base.html" %}
+
+{% block title %}{{ page_title }} — Job Search{% endblock %}
+
+{% block content %}
+    <header class="page-head">
+      <div>
+        <h1>{{ page_title }}</h1>
+        <p class="page-sub">{{ page_sub }}</p>
+      </div>
+    </header>
+
+    <nav class="view-tabs" aria-label="Job views">
+      {% for v in views %}
+      <a href="{{ v.url }}" class="view-tab{% if v.active %} active{% endif %}"{% if v.active %} aria-current="page"{% endif %}>
+        {{ v.label }}
+        <span class="tab-count">{{ "{:,}".format(v.count) }}</span>
+      </a>
+      {% endfor %}
+    </nav>
+
+    <form class="toolbar" method="get" action="/jobs" role="search">
+      {% if status != 'approved' %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
+      {% if notified is not none %}<input type="hidden" name="notified" value="{{ notified }}">{% endif %}
+      {% if fit_min is not none %}<input type="hidden" name="fit_min" value="{{ fit_min }}">{% endif %}
+      <div class="search">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+        <input type="search" name="q" value="{{ q }}" placeholder="Search title, company, industry or location" aria-label="Search jobs" autocomplete="off" spellcheck="false">
+        {% if q %}<a class="search-clear" href="{{ clear_url }}" aria-label="Clear search">×</a>{% endif %}
+      </div>
+      <label class="visually-hidden" for="sort">Sort jobs</label>
+      <select id="sort" name="sort" class="sort-select" onchange="this.form.submit()">
+        {% for option in sort_options %}
+        <option value="{{ option.value }}"{% if option.active %} selected{% endif %}>{{ option.label }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn">Apply</button>
+    </form>
+
+    {% if status == 'approved' %}
+    <div class="filter-row" aria-label="Filter inbox">
+      <span class="filter-label">Delivery</span>
+      {% for link in notified_links %}
+      <a href="{{ link.url }}" class="filter-chip{% if link.active %} active{% endif %}"{% if link.active %} aria-current="true"{% endif %}>
+        {{ link.label }} <span>{{ "{:,}".format(link.count) }}</span>
+      </a>
+      {% endfor %}
+      <span class="filter-divider" aria-hidden="true"></span>
+      <span class="filter-label">Fit</span>
+      {% for link in fit_links %}
+      <a href="{{ link.url }}" class="filter-chip{% if link.active %} active{% endif %}"{% if link.active %} aria-current="true"{% endif %}>
+        {{ link.label }}
+      </a>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <div class="list-head">
+      <p class="list-count">
+        {% if total %}
+        Showing <strong>{{ showing_from }}–{{ showing_to }}</strong> of <strong>{{ "{:,}".format(total) }}</strong>
+        {% else %}
+        No matching jobs
+        {% endif %}
+      </p>
+      {% if pages > 1 %}<span class="page-count">Page {{ page }} of {{ pages }}</span>{% endif %}
+    </div>
+
+    {% if jobs %}
+    <div class="job-list">
+      {% for j in jobs %}
+      <article class="job-row">
+        <div class="job-main">
+          <a class="job-title" href="/jobs/{{ j.id }}">{{ j.title or '(untitled)' }}</a>
+          <p class="job-meta">
+            <span class="job-company">{{ j.company or '—' }}</span>
+            {% if j.location %}
+            <span class="sep" aria-hidden="true">·</span>
+            <span>{{ j.location }}</span>
+            {% endif %}
+          </p>
+          <div class="job-tags">
+            {% if j.gics_code %}
+            <span class="tag tag-gics" title="{{ j.gics_code }}{% if j.gics_confidence is not none %} · confidence {{ '%.0f'|format(j.gics_confidence * 100) }}%{% endif %}">
+              <span class="tag-name">{{ j.gics_name or j.industry or 'Industry unknown' }}</span>
+              <span class="tag-code">{{ j.gics_code }}</span>
+            </span>
+            {% elif j.industry %}
+            <span class="tag">{{ j.industry }}</span>
+            {% endif %}
+            {% if j.job_type %}<span class="tag">{{ j.job_type_label or j.job_type }}</span>{% endif %}
+            {% if j.is_remote %}<span class="tag">Remote</span>{% endif %}
+          </div>
+        </div>
+
+        <div class="job-fit">
+          {% if j.fit_score is not none %}
+          <span class="fit-value">{{ "%.0f"|format(j.fit_score) }}<span>/10</span></span>
+          <span class="fit-meter" aria-hidden="true">
+            {% for i in range(5) %}<i{% if i < j.fit_bars %} class="on"{% endif %}></i>{% endfor %}
+          </span>
+          {% else %}
+          <span class="dim" title="No fit score">—</span>
+          {% endif %}
+        </div>
+
+        <div class="job-side">
+          {% if j.status == 'approved' %}
+            {% if j.notified %}
+            <span class="status status-ok"><i aria-hidden="true"></i>Notified</span>
+            {% else %}
+            <span class="status status-warn"><i aria-hidden="true"></i>Waiting</span>
+            {% endif %}
+          {% elif j.status == 'rejected' %}
+          <span class="status status-bad"{% if j.rejection_detail_label %} title="{{ j.rejection_detail_label }}"{% endif %}><i aria-hidden="true"></i>{{ j.rejection_label or 'Rejected' }}</span>
+          {% elif j.status == 'unknown' %}
+          <span class="status status-warn"><i aria-hidden="true"></i>Needs review</span>
+          {% else %}
+          <span class="status"><i aria-hidden="true"></i>{{ j.status or '—' }}</span>
+          {% endif %}
+          <span class="job-age" title="{{ format_dt(j.scraped_at) }}">
+            {% if j.is_new %}<span class="new-dot" aria-label="New"></span>{% endif %}
+            {{ rel_time(j.scraped_at) }}
+          </span>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+
+    {% if pages > 1 %}
+    <nav class="pagination" aria-label="Pagination">
+      {% if prev_url %}
+      <a class="btn btn-small" href="{{ prev_url }}" rel="prev">← Previous</a>
+      {% else %}
+      <span class="btn btn-small" aria-disabled="true">← Previous</span>
+      {% endif %}
+      <span class="page-count">Page {{ page }} of {{ pages }}</span>
+      {% if next_url %}
+      <a class="btn btn-small" href="{{ next_url }}" rel="next">Next →</a>
+      {% else %}
+      <span class="btn btn-small" aria-disabled="true">Next →</span>
+      {% endif %}
+    </nav>
+    {% endif %}
+
+    {% else %}
+    <div class="empty-state">
+      <span class="icon" aria-hidden="true">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13.5V6.5A1.5 1.5 0 0 1 4.5 5h15A1.5 1.5 0 0 1 21 6.5v7"/><path d="M3 13.5h5l1.2 2.2h5.6L16 13.5h5v4A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>
+      </span>
+      {% if q %}
+      <div>No jobs match “{{ q }}”.</div>
+      <div class="hint"><a href="{{ clear_url }}">Clear search</a>{% if status != 'all' %} or <a href="/jobs?status=all">browse all jobs</a>{% endif %}.</div>
+      {% elif status == 'approved' %}
+      <div>The inbox is empty.</div>
+      <div class="hint"><a href="/jobs?status=all">Browse all jobs</a>, or run the pipeline from the sidebar.</div>
+      {% elif status == 'rejected' %}
+      <div>Nothing has been rejected yet.</div>
+      <div class="hint">Rejected postings will appear here with the reason they were filtered.</div>
+      {% elif status == 'unknown' %}
+      <div>No postings are waiting for review.</div>
+      <div class="hint">Rows without a clear verdict land here.</div>
+      {% else %}
+      <div>No jobs yet.</div>
+      <div class="hint">Hit <code>Run now</code> in the sidebar, or run <code>job-search run</code> from the shell, and the newest postings will land here.</div>
+      {% endif %}
+    </div>
+    {% endif %}
+{% endblock %}

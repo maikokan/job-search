@@ -1,0 +1,66 @@
+{% if runs %}
+<div class="table-wrap">
+  <table class="runs-table">
+    <colgroup>
+      <col class="col-run">
+      <col class="col-started">
+      <col class="col-status">
+      <col class="col-duration">
+      <col span="6" class="col-count">
+    </colgroup>
+    <thead>
+      <tr>
+        <th scope="col">Run</th>
+        <th scope="col">Started</th>
+        <th scope="col">Status</th>
+        <th scope="col">Duration</th>
+        <th scope="col" class="num">Scraped</th>
+        <th scope="col" class="num">New</th>
+        <th scope="col" class="num">LLM calls</th>
+        <th scope="col" class="num">Notified</th>
+        <th scope="col" class="num">Rejected</th>
+        <th scope="col" class="num">Uncertain</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in runs %}
+      <tr>
+        <td class="cell-run-id"><a href="/runs/{{ r.id }}" title="Open run #{{ r.id }}">#{{ r.id }}</a></td>
+        <td class="cell-started">{{ format_dt(r.started_at) }}</td>
+        <td>
+          {% if r.state == 'error' %}
+          <span class="status status-bad" title="{{ error_title(r.error) }}"><i aria-hidden="true"></i>error</span>
+          {% elif r.state == 'running' %}
+          <span class="status status-info"><i class="pulse" aria-hidden="true"></i>running</span>
+          {% elif r.state == 'interrupted' %}
+          <span class="status status-warn" title="Started {{ format_dt(r.started_at) }} but never finished"><i aria-hidden="true"></i>interrupted</span>
+          {% else %}
+          <span class="status status-ok"><i aria-hidden="true"></i>ok</span>
+          {% endif %}
+        </td>
+        <td class="num">{% if r.error %}—{% elif r.started_at and r.finished_at %}{{ calc_duration(r.started_at, r.finished_at) }}{% else %}—{% endif %}</td>
+        <td class="num">{{ r.jobs_scraped or 0 }}</td>
+        <td class="num">{{ r.jobs_new or 0 }}</td>
+        <td class="num">{{ r.llm_calls_made or 0 }}</td>
+        <td class="num">{{ r.jobs_notified or 0 }}</td>
+        <td class="num">{{ r.jobs_rejected or 0 }}</td>
+        <td class="num">{{ r.jobs_uncertain or 0 }}</td>
+      </tr>
+      {% if r.error %}
+      <tr class="run-error-row">
+        <td colspan="10"><span class="err-tag">Error</span>{{ error_title(r.error) }}</td>
+      </tr>
+      {% endif %}
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty-state">
+  <span class="icon" aria-hidden="true">
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3.2 2"/></svg>
+  </span>
+  <div>No runs recorded yet.</div>
+  <div class="hint">Hit <code>Run now</code> in the sidebar to trigger a manual pipeline run.</div>
+</div>
+{% endif %}

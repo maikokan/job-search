@@ -17,6 +17,8 @@ import json
 import sqlite3
 import sys
 
+import pytest
+
 from src.cli import build_parser, dispatch, main
 
 # --- parser structure ------------------------------------------------------
@@ -54,12 +56,21 @@ def test_build_parser_has_status_subcommand():
 
 
 def test_build_parser_has_migrate_subcommand_with_subcommand():
-    """'migrate schema' / 'migrate config' are nested subcommands."""
+    """'migrate schema' is a nested subcommand."""
     p = build_parser()
     args = p.parse_args(["migrate", "schema"])
     assert args.command == "migrate"
     assert args.migrate_command == "schema"
 
+
+@pytest.mark.xfail(
+    strict=False,
+    reason="`migrate config` (and its scripts/migrate_config.py secrets split) "
+           "was removed; only `migrate schema` remains",
+)
+def test_build_parser_has_migrate_config_subcommand():
+    """'migrate config' used to be a nested subcommand."""
+    p = build_parser()
     args2 = p.parse_args(["migrate", "config"])
     assert args2.migrate_command == "config"
 
@@ -80,11 +91,12 @@ def test_flat_flags_routed_to_run(monkeypatch, tmp_path):
     captured = {}
 
     class FakePipeline:
-        def __init__(self, config, validated, no_ai=False, dry_run=False, backfill=False):
+        def __init__(self, config, validated, no_ai=False, dry_run=False, backfill=False,
+                     tracker=None, runlog=None, max_llm_calls=0):
             captured["backfill"] = backfill
             captured["no_ai"] = no_ai
 
-        def run(self):
+        def run(self, run_id=None):
             captured["run_called"] = True
 
     monkeypatch.setattr("src.cli.Pipeline", FakePipeline)
@@ -93,6 +105,10 @@ def test_flat_flags_routed_to_run(monkeypatch, tmp_path):
         "src.cli.load_config",
         lambda path=None: {"ai": {}, "database": {"path": str(tmp_path / "jobs.db")}},
     )
+    # cmd_run opens a RunTracker on the resolved DB path, which needs the
+    # full schema (the `runs` table) to exist.
+    from src.db import setup_database
+    setup_database(str(tmp_path / 'jobs.db')).close()
     monkeypatch.setattr(sys, "argv", ["job-search", "--backfill", "--config", "whatever"])
 
     main()
@@ -106,11 +122,12 @@ def test_explicit_run_subcommand_works(monkeypatch, tmp_path):
     captured = {}
 
     class FakePipeline:
-        def __init__(self, config, validated, no_ai=False, dry_run=False, backfill=False):
+        def __init__(self, config, validated, no_ai=False, dry_run=False, backfill=False,
+                     tracker=None, runlog=None, max_llm_calls=0):
             captured["backfill"] = backfill
             captured["no_ai"] = no_ai
 
-        def run(self):
+        def run(self, run_id=None):
             captured["run_called"] = True
 
     monkeypatch.setattr("src.cli.Pipeline", FakePipeline)
@@ -119,6 +136,10 @@ def test_explicit_run_subcommand_works(monkeypatch, tmp_path):
         "src.cli.load_config",
         lambda path=None: {"ai": {}, "database": {"path": str(tmp_path / "jobs.db")}},
     )
+    # cmd_run opens a RunTracker on the resolved DB path, which needs the
+    # full schema (the `runs` table) to exist.
+    from src.db import setup_database
+    setup_database(str(tmp_path / 'jobs.db')).close()
     monkeypatch.setattr(sys, "argv", ["job-search", "run", "--backfill"])
 
     main()
@@ -277,6 +298,11 @@ def test_migrate_schema_calls_apply_v2_migrations(tmp_path, monkeypatch):
     conn.close()
 
 
+@pytest.mark.xfail(
+    strict=False,
+    reason="cmd_migrate_config was removed; the `migrate config` subcommand no "
+           "longer exists (the old scripts/migrate_config.py is orphaned)",
+)
 def test_migrate_config_delegates_to_script(tmp_path, monkeypatch):
     """`migrate config` invokes scripts/migrate_config.py logic."""
     from src.cli import cmd_migrate_config
@@ -311,22 +337,214 @@ def test_replay_subcommand_stub(capsys, monkeypatch):
 
 
 def test_serve_subcommand_calls_run_server(monkeypatch, capsys):
-    """`serve` delegates to src.serve.run_server with the right host/port."""
+    """`serve` is a deprecated alias: it delegates to cmd_daemon."""
     from src.cli import cmd_serve
 
-    called = {"host": None, "port": None}
+    called = {"args": None}
 
-    def fake_run_server(host, port):
-        called["host"] = host
-        called["port"] = port
+    def fake_cmd_daemon(args):
+        called["args"] = args
+        return 0
 
-    # Patch at the import site in cli (lazy import inside cmd_serve).
-    monkeypatch.setattr("src.serve.run_server", fake_run_server)
+    # cmd_serve no longer talks to src.serve.run_server directly; it aliases
+    # the daemon handler (scheduler + web UI in one process).
+    monkeypatch.setattr("src.cli.cmd_daemon", fake_cmd_daemon)
 
     args = argparse.Namespace(host="127.0.0.1", port=9999)
     rc = cmd_serve(args)
     assert rc == 0
-    assert called == {"host": "127.0.0.1", "port": 9999}
+    assert called["args"] is args
+
+
+def test_vacuum_checkpoints_and_vacuums(tmp_path):
+    from src.cli import cmd_vacuum
+    from src.db import setup_database
+
+    db_path = str(tmp_path / "jobs.db")
+    conn = setup_database(db_path)
+    conn.execute(
+        "INSERT INTO runs (started_at, finished_at) VALUES "
+        "('2026-11-27T00:00:00', '2026-11-27T00:01:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    rc = cmd_vacuum(argparse.Namespace(db_path=db_path))
+    assert rc == 0
+    assert (tmp_path / "jobs.db").exists()
+
+
+# --- DB/config path flags on run/status/logs/vacuum/migrate -----------------
+
+
+def test_parser_accepts_db_path_on_run_and_flat_flags():
+    from src.cli import _parse_with_back_compat
+
+    p = build_parser()
+    args = p.parse_args(["run", "--db-path", "/tmp/x.db"])
+    assert args.command == "run"
+    assert args.db_path == "/tmp/x.db"
+
+    flat = _parse_with_back_compat(
+        ["jobsearch", "--backfill", "--db-path", "/tmp/y.db"]
+    )
+    assert flat.command == "run"
+    assert flat.db_path == "/tmp/y.db"
+    assert flat.backfill is True
+
+
+def test_parser_accepts_config_and_db_path_on_maintenance_commands():
+    p = build_parser()
+    for argv in (
+        ["status", "--config", "c.yaml", "--db-path", "/tmp/a.db"],
+        ["vacuum", "--config", "c.yaml", "--db-path", "/tmp/a.db"],
+        ["logs", "1", "--config", "c.yaml", "--db-path", "/tmp/a.db"],
+        ["migrate", "schema", "--config", "c.yaml", "--db-path", "/tmp/a.db"],
+        ["migrate", "--config", "c.yaml", "--db-path", "/tmp/a.db", "schema"],
+    ):
+        args = p.parse_args(argv)
+        assert args.config == "c.yaml", argv
+        assert args.db_path == "/tmp/a.db", argv
+
+
+def _write_cfg(tmp_path, db_path, name="config.yaml"):
+    import yaml
+
+    cfg = tmp_path / name
+    cfg.write_text(
+        yaml.safe_dump({
+            "search": {"terms": ["intern"]},
+            "ai": {},
+            "database": {"path": str(db_path)},
+        }),
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def test_status_honors_config_db_path(tmp_path, capsys):
+    from src.cli import cmd_status
+    from src.db import setup_database
+
+    db_path = tmp_path / "configured.db"
+    conn = setup_database(str(db_path))
+    conn.execute(
+        "INSERT INTO runs (started_at, finished_at, jobs_scraped) "
+        "VALUES ('2026-01-01T00:00:00', '2026-01-01T00:01:00', 77)"
+    )
+    conn.commit()
+    conn.close()
+    cfg = _write_cfg(tmp_path, db_path)
+
+    rc = cmd_status(
+        argparse.Namespace(config=str(cfg), db_path=None, format="json")
+    )
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["last_run"]["jobs_scraped"] == 77
+
+
+def test_status_db_path_override_beats_config(tmp_path, capsys):
+    from src.cli import cmd_status
+    from src.db import setup_database
+
+    cfg_db = tmp_path / "ignored.db"
+    override = tmp_path / "override.db"
+    conn = setup_database(str(override))
+    conn.execute(
+        "INSERT INTO runs (started_at, finished_at, jobs_scraped) "
+        "VALUES ('2026-01-01T00:00:00', '2026-01-01T00:01:00', 88)"
+    )
+    conn.commit()
+    conn.close()
+    cfg = _write_cfg(tmp_path, cfg_db)
+
+    rc = cmd_status(
+        argparse.Namespace(config=str(cfg), db_path=str(override), format="json")
+    )
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["last_run"]["jobs_scraped"] == 88
+
+
+def test_logs_honors_config_db_path(tmp_path, capsys):
+    from src.cli import cmd_logs
+    from src.db import setup_database
+
+    db_path = tmp_path / "logs.db"
+    conn = setup_database(str(db_path))
+    cur = conn.execute(
+        "INSERT INTO runs (started_at, finished_at, jobs_scraped) "
+        "VALUES ('2026-01-01T00:00:00', '2026-01-01T00:01:00', 5)"
+    )
+    run_id = cur.lastrowid
+    conn.execute(
+        "INSERT INTO run_log (run_id, elapsed_ms, type, stage, message, data) "
+        "VALUES (?, 12, 'pipeline.start', NULL, 'hello event', NULL)",
+        (run_id,),
+    )
+    conn.commit()
+    conn.close()
+    cfg = _write_cfg(tmp_path, db_path)
+
+    rc = cmd_logs(argparse.Namespace(
+        config=str(cfg), db_path=None, run_id=None, last=True, no_data=True
+    ))
+    assert rc == 0
     out = capsys.readouterr().out
-    assert "127.0.0.1:9999" in out
-    assert "Ctrl+C" in out
+    assert "hello event" in out
+
+
+def test_vacuum_honors_config_db_path(tmp_path, capsys):
+    from src.cli import cmd_vacuum
+    from src.db import setup_database
+
+    db_path = tmp_path / "vacuum.db"
+    conn = setup_database(str(db_path))
+    conn.execute(
+        "INSERT INTO runs (started_at, finished_at) "
+        "VALUES ('2026-01-01T00:00:00', '2026-01-01T00:01:00')"
+    )
+    conn.commit()
+    conn.close()
+    cfg = _write_cfg(tmp_path, db_path)
+
+    rc = cmd_vacuum(argparse.Namespace(config=str(cfg), db_path=None))
+    assert rc == 0
+    assert str(db_path) in capsys.readouterr().out
+
+
+def test_migrate_schema_creates_fresh_db_via_setup_database(tmp_path):
+    from src.db import SCHEMA_VERSION
+
+    fresh = tmp_path / "fresh.db"
+    rc = main(["job-search", "migrate", "schema", "--db-path", str(fresh)])
+    assert rc == 0
+    assert fresh.exists()
+    conn = sqlite3.connect(str(fresh))
+    try:
+        tables = {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert {"jobs", "runs", "verdicts", "decisions", "schema_version"} <= tables
+        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        conn.close()
+
+
+def test_migrate_schema_honors_config_db_path(tmp_path):
+    db_path = tmp_path / "from_config.db"
+    cfg = _write_cfg(tmp_path, db_path)
+    rc = main(["job-search", "migrate", "schema", "--config", str(cfg)])
+    assert rc == 0
+    assert db_path.exists()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='runs'"
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()

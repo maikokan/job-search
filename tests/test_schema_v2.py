@@ -92,7 +92,8 @@ def test_verdicts_insert_and_query(tmp_path):
         "SELECT fit, fit_confidence, gics_code, prompt_version FROM verdicts WHERE job_id=?",
         (job_id(job['url']),),
     ).fetchone()
-    assert row == ('yes', 0.9, 40203020, 'v1')
+    # setup_database sets row_factory = sqlite3.Row, so compare as a tuple.
+    assert tuple(row) == ('yes', 0.9, 40203020, 'v1')
     conn.close()
 
 
@@ -144,7 +145,8 @@ def test_decisions_table_write_and_query(tmp_path):
         "SELECT outcome, aggregated_fit, num_passes FROM decisions WHERE job_id=?",
         (job_id(job['url']),),
     ).fetchone()
-    assert row == ('notify', 'yes', 3)
+    # setup_database sets row_factory = sqlite3.Row, so compare as a tuple.
+    assert tuple(row) == ('notify', 'yes', 3)
     conn.close()
 
 
@@ -160,5 +162,6 @@ def test_runs_table_write_and_query(tmp_path):
     row = conn.execute(
         "SELECT jobs_scraped, llm_calls_made FROM runs ORDER BY id DESC LIMIT 1"
     ).fetchone()
-    assert row == (100, 5)
+    # setup_database sets row_factory = sqlite3.Row, so compare as a tuple.
+    assert tuple(row) == (100, 5)
     conn.close()

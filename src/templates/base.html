@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}Job Search{% endblock %}</title>
+  <link rel="icon" href="/static/favicon.ico?v=2" sizes="16x16 32x32 48x48">
+  <link rel="icon" href="/static/favicon.svg?v=2" type="image/svg+xml">
+  <link rel="icon" type="image/png" sizes="96x96" href="/static/favicon-96x96.png?v=2">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=2">
+  <link rel="manifest" href="/static/site.webmanifest?v=2">
+  <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191815" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="/static/styles.css?v=4">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  {% include "sidebar.html" %}
+  <main class="main" id="main" tabindex="-1">
+    <div class="page">
+{% block content %}{% endblock %}    </div>
+  </main>
+{% block scripts %}{% endblock %}
+<script>
+(function() {
+  var form = document.getElementById('run-now-form');
+  if (!form) return;
+  form.addEventListener('submit', function() {
+    var btn = form.querySelector('button[type="submit"]');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Starting…';
+    }
+  });
+})();
+</script>
+</body>
+</html>

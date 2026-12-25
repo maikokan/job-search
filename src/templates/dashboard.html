@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard — Job Search{% endblock %}
+
+{% block content %}
+    {% set nr = next_run() %}
+    <header class="page-head">
+      <div>
+        <h1>Dashboard</h1>
+        <p class="page-sub">The last successful run, the inbox and the schedule</p>
+      </div>
+    </header>
+
+    {% if is_running %}
+    <div class="running-banner" role="status" aria-live="polite">
+      <span class="dot pulse" aria-hidden="true"></span>
+      <span>
+        Currently running
+        {% if run_mode == 'scheduled' %}(scheduled){% else %}(manual){% endif %}
+        {% if run_stage %}· {{ run_stage }}{% endif %}
+        {% if active_run %}· started {{ rel_time(active_run.started_at) }}{% endif %}
+      </span>
+    </div>
+    {% endif %}
+
+    {% if stale_run %}
+    <div class="notice notice-warn">
+      <strong>Run #{{ stale_run.id }} never finished.</strong>
+      It started {{ rel_time(stale_run.started_at) }} ({{ format_dt(stale_run.started_at) }}) and has no end time.
+      The counters below are from the last completed run; check the daemon logs if this keeps happening.
+      <a href="/runs">View runs</a>
+    </div>
+    {% endif %}
+
+    {% if failed_run %}
+    <div class="notice notice-bad">
+      <strong>Run #{{ failed_run.id }} failed.</strong>
+      {{ format_dt(failed_run.started_at) }} · {{ error_hint(error) }}
+      <a href="/runs">View runs</a>
+    </div>
+    {% endif %}
+
+    {% if status_counts.pending %}
+    <div class="notice">
+      <strong>{{ "{:,}".format(status_counts.pending) }} approved posting{{ '' if status_counts.pending == 1 else 's' }}</strong>
+      {{ 'has' if status_counts.pending == 1 else 'have' }} not reached Telegram yet.
+      <a href="/jobs?status=approved&amp;notified=0">Review waiting postings</a>
+    </div>
+    {% endif %}
+
+    <div class="stat-row">
+      <div class="stat">
+        <div class="stat-label">Last successful run</div>
+        <div class="stat-value is-date {% if not last_run %}is-dim{% endif %}">{% if last_run %}{{ format_dt(last_run.started_at) }}{% else %}—{% endif %}</div>
+        <div class="stat-sub">
+          {% if last_run %}
+            {{ rel_time(last_run.started_at) }}{% if last_run.finished_at %} · {{ calc_duration(last_run.started_at, last_run.finished_at) }}{% endif %}
+          {% else %}No successful runs yet{% endif %}
+        </div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Inbox</div>
+        <div class="stat-value is-accent">{{ "{:,}".format(status_counts.approved) }}</div>
+        <div class="stat-sub">{{ "{:,}".format(status_counts.notified) }} notified · {{ "{:,}".format(status_counts.pending) }} waiting</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Next run</div>
+        <div class="stat-value {% if nr.label == '—' %}is-dim{% endif %}">{{ nr.label }}</div>
+        <div class="stat-sub">{{ nr.sub }}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Database size</div>
+        <div class="stat-value">{{ db_size() }}</div>
+        <div class="stat-sub">{{ "{:,}".format(status_counts.all) }} jobs · WAL included</div>
+      </div>
+    </div>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Last successful run</h2>
+        <a class="section-link" href="/runs">All runs</a>
+      </div>
+      <div class="counter-row">
+        <div class="counter">
+          <span class="counter-num">{{ (last_run.jobs_scraped or 0) if last_run else '—' }}</span>
+          <span class="counter-label">Scraped</span>
+        </div>
+        <div class="counter is-accent">
+          <span class="counter-num">{{ (last_run.jobs_new or 0) if last_run else '—' }}</span>
+          <span class="counter-label">New</span>
+        </div>
+        <div class="counter">
+          <span class="counter-num">{{ (last_run.llm_calls_made or 0) if last_run else '—' }}</span>
+          <span class="counter-label">LLM calls</span>
+        </div>
+        <div class="counter">
+          <span class="counter-num">{{ (last_run.jobs_notified or 0) if last_run else '—' }}</span>
+          <span class="counter-label">Notified</span>
+        </div>
+        <div class="counter">
+          <span class="counter-num">{{ (last_run.jobs_rejected or 0) if last_run else '—' }}</span>
+          <span class="counter-label">Rejected</span>
+        </div>
+        <div class="counter">
+          <span class="counter-num">{{ (last_run.jobs_uncertain or 0) if last_run else '—' }}</span>
+          <span class="counter-label">Uncertain</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Recent runs</h2>
+        <a class="section-link" href="/runs">Run history</a>
+      </div>
+      {% with runs = recent_runs %}
+        {% include "_runs_table.html" %}
+      {% endwith %}
+    </section>
+{% endblock %}

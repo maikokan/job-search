@@ -213,23 +213,53 @@ def test_check_consecutive_failures_all_success(tmp_path):
 
 
 def test_check_consecutive_failures_two_in_a_row(tmp_path):
-    """2 consecutive errors → 2, not yet at threshold."""
+    """2 consecutive errors after a productive success → 2, not yet at threshold."""
     import sqlite3
     db_path = tmp_path / "jobs.db"
     setup_database(str(db_path))
     conn = sqlite3.connect(str(db_path))
-    # 2 errors, 1 success, 1 error
-    for i, err in enumerate(["err1", "err2", None, "err4"]):
+    # oldest -> newest: productive success, then two errors.
+    rows = [
+        (None, 7),   # productive success (llm_calls_made > 0) resets the streak
+        ("err2", 1),
+        ("err4", 1),
+    ]
+    for i, (err, llm_calls) in enumerate(rows):
         conn.execute(
-            "INSERT INTO runs (started_at, finished_at, error) VALUES (?, ?, ?)",
-            (f"2024-06-0{i + 1}T00:00:00", f"2024-06-0{i + 1}T00:01:00", err),
+            "INSERT INTO runs (started_at, finished_at, error, llm_calls_made) "
+            "VALUES (?, ?, ?, ?)",
+            (f"2024-06-0{i + 1}T00:00:00", f"2024-06-0{i + 1}T00:01:00", err, llm_calls),
         )
     conn.commit()
     conn.close()
-    # Most-recent first: err4 (error), then success, then err2, then err1.
-    # Consecutive from the end: 1. (err4 is the most recent failure,
-    # but the success after err1/err2 breaks the chain.)
-    assert check_consecutive_failures(str(db_path)) == 1
+    # Most-recent first: err4, err2 → 2. The productive success below them
+    # stops the count.
+    assert check_consecutive_failures(str(db_path)) == 2
+
+
+def test_check_consecutive_failures_neutral_success_does_not_reset(tmp_path):
+    """A success with llm_calls_made = 0 is neutral: it neither counts as a
+    failure nor resets the streak (it did no classification work, so it says
+    nothing about whether the LLM backend recovered).
+    """
+    import sqlite3
+    db_path = tmp_path / "jobs.db"
+    setup_database(str(db_path))
+    conn = sqlite3.connect(str(db_path))
+    rows = [
+        ("err1", 1),
+        (None, 0),   # neutral: empty scrape, nothing classified
+        ("err3", 1),
+    ]
+    for i, (err, llm_calls) in enumerate(rows):
+        conn.execute(
+            "INSERT INTO runs (started_at, finished_at, error, llm_calls_made) "
+            "VALUES (?, ?, ?, ?)",
+            (f"2024-06-0{i + 1}T00:00:00", f"2024-06-0{i + 1}T00:01:00", err, llm_calls),
+        )
+    conn.commit()
+    conn.close()
+    assert check_consecutive_failures(str(db_path)) == 2
 
 
 def test_check_consecutive_failures_at_threshold(tmp_path):
@@ -292,3 +322,275 @@ def test_check_consecutive_failures_most_recent_first(tmp_path):
 def test_check_consecutive_failures_threshold_constant():
     """The threshold constant is 3 (per Q&A: '3 consecutive whole-run failures')."""
     assert CONSECUTIVE_FAILURE_THRESHOLD == 3
+
+
+def test_reconcile_orphan_runs_marks_dead_runs_and_spares_live_ones(tmp_path):
+    """An unfinished row older than the window is adopted; a recent one is not."""
+    import datetime
+    import sqlite3
+
+    from src.observability import reconcile_orphan_runs
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path).close()
+    now = datetime.datetime.now()
+    old = (now - datetime.timedelta(hours=3)).isoformat(timespec="seconds")
+    recent = (now - datetime.timedelta(minutes=5)).isoformat(timespec="seconds")
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO runs (id, started_at, finished_at) VALUES (1, ?, NULL)",
+        (old,),
+    )
+    conn.execute(
+        "INSERT INTO runs (id, started_at, finished_at) VALUES (2, ?, NULL)",
+        (recent,),
+    )
+    conn.execute(
+        "INSERT INTO runs (id, started_at, finished_at) VALUES (3, ?, ?)",
+        (old, old),
+    )
+    conn.commit()
+    conn.close()
+
+    assert reconcile_orphan_runs(db_path, max_age_minutes=45) == 1
+
+    conn = sqlite3.connect(db_path)
+    rows = dict(conn.execute(
+        "SELECT id, error FROM runs ORDER BY id"
+    ).fetchall())
+    conn.close()
+    assert "Interrupted" in (rows[1] or "")
+    assert rows[2] is None
+    assert rows[3] is None
+
+    # Startup adopts every unfinished row because no run can be in flight.
+    assert reconcile_orphan_runs(db_path, max_age_minutes=None) == 1
+    conn = sqlite3.connect(db_path)
+    assert conn.execute(
+        "SELECT error FROM runs WHERE id = 2"
+    ).fetchone()[0]
+    conn.close()
+
+
+# --- maybe_send_failure_alert ---------------------------------------------
+
+def _insert_run(db_path, *, error=None, llm_calls=0, started="2026-06-01T00:00:00"):
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO runs (started_at, finished_at, error, llm_calls_made) "
+        "VALUES (?, ?, ?, ?)",
+        (started, started, error, llm_calls),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_maybe_send_failure_alert_sends_once_per_streak_and_escapes(
+    tmp_path, monkeypatch
+):
+    from src import telegram
+    from src.observability import maybe_send_failure_alert
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path).close()
+    _insert_run(db_path, error="ValueError: bad <tag> & stuff", llm_calls=1)
+    _insert_run(db_path, error="ValueError: second <err>", llm_calls=1)
+    _insert_run(db_path, error="ValueError: third <err>", llm_calls=1)
+
+    sent = []
+    monkeypatch.setattr(
+        telegram, "send_alert", lambda text: sent.append(text) or True
+    )
+
+    assert maybe_send_failure_alert(db_path) is True
+    assert len(sent) == 1
+    assert "3 consecutive failed runs" in sent[0]
+    assert "bad &lt;tag&gt; &amp; stuff" in sent[0]
+    assert "<tag>" not in sent[0]
+    assert "#" in sent[0]
+
+    # Same streak: no second alert.
+    assert maybe_send_failure_alert(db_path) is False
+    assert len(sent) == 1
+
+
+def test_maybe_send_failure_alert_below_threshold_does_not_send(
+    tmp_path, monkeypatch
+):
+    from src import telegram
+    from src.observability import maybe_send_failure_alert
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path).close()
+    _insert_run(db_path, error="err1", llm_calls=1)
+    _insert_run(db_path, error="err2", llm_calls=1)
+
+    sent = []
+    monkeypatch.setattr(
+        telegram, "send_alert", lambda text: sent.append(text) or True
+    )
+    assert maybe_send_failure_alert(db_path) is False
+    assert sent == []
+
+
+def test_maybe_send_failure_alert_send_failure_allows_retry(
+    tmp_path, monkeypatch
+):
+    from src import telegram
+    from src.observability import maybe_send_failure_alert
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path).close()
+    for i in range(3):
+        _insert_run(db_path, error=f"err{i}", llm_calls=1)
+
+    results = [False, True]
+    sent = []
+    monkeypatch.setattr(
+        telegram,
+        "send_alert",
+        lambda text: sent.append(text) or results.pop(0),
+    )
+
+    # First attempt fails: state must not record an active alert.
+    assert maybe_send_failure_alert(db_path) is False
+    assert maybe_send_failure_alert(db_path) is True
+    assert len(sent) == 2
+    assert maybe_send_failure_alert(db_path) is False
+
+
+def test_maybe_send_failure_alert_rearms_after_productive_run(
+    tmp_path, monkeypatch
+):
+    from src import telegram
+    from src.observability import maybe_send_failure_alert
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path).close()
+    for i in range(3):
+        _insert_run(db_path, error=f"err{i}", llm_calls=1)
+
+    sent = []
+    monkeypatch.setattr(
+        telegram, "send_alert", lambda text: sent.append(text) or True
+    )
+    assert maybe_send_failure_alert(db_path) is True
+    assert len(sent) == 1
+
+    # Productive success clears the streak; the next call re-arms state.
+    _insert_run(db_path, error=None, llm_calls=5)
+    assert maybe_send_failure_alert(db_path) is False
+
+    for i in range(3):
+        _insert_run(db_path, error=f"new-err{i}", llm_calls=1)
+    assert maybe_send_failure_alert(db_path) is True
+    assert len(sent) == 2
+
+
+def test_maybe_send_failure_alert_neutral_success_does_not_break_streak(
+    tmp_path, monkeypatch
+):
+    from src import telegram
+    from src.observability import maybe_send_failure_alert
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path).close()
+    _insert_run(db_path, error="err1", llm_calls=1)
+    _insert_run(db_path, error="err2", llm_calls=1)
+    _insert_run(db_path, error=None, llm_calls=0)  # neutral
+    _insert_run(db_path, error="err3", llm_calls=1)
+
+    sent = []
+    monkeypatch.setattr(
+        telegram, "send_alert", lambda text: sent.append(text) or True
+    )
+    assert maybe_send_failure_alert(db_path) is True
+    assert len(sent) == 1
+
+
+# --- RunTracker traceback formatting --------------------------------------
+
+def test_run_tracker_error_first_line_and_traceback_capped(tmp_path):
+    import sqlite3
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path)
+
+    try:
+        with RunTracker(db_path):
+            raise ValueError("boom <bad> & fail")
+    except ValueError:
+        pass
+
+    conn = sqlite3.connect(db_path)
+    error = conn.execute(
+        "SELECT error FROM runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()[0]
+    conn.close()
+    assert error is not None
+    assert len(error) <= 4000
+    lines = error.splitlines()
+    assert lines[0] == "ValueError: boom <bad> & fail"
+    assert "Traceback" in error
+
+
+def test_run_tracker_error_huge_message_still_capped(tmp_path):
+    import sqlite3
+
+    db_path = str(tmp_path / "jobs.db")
+    setup_database(db_path)
+    try:
+        with RunTracker(db_path):
+            raise RuntimeError("x" * 10000)
+    except RuntimeError:
+        pass
+    conn = sqlite3.connect(db_path)
+    error = conn.execute(
+        "SELECT error FROM runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()[0]
+    conn.close()
+    assert len(error) == 4000
+    assert error.startswith("RuntimeError: ")
+
+
+# --- ThreadSafeRunLogger flush/close --------------------------------------
+
+class _FakeRealLogger:
+    def __init__(self):
+        self.events = []
+        self.metrics = []
+
+    def event(self, type, stage=None, message=None, **data):
+        self.events.append((type, stage, message, data))
+
+    def metric(self, name, value, stage=None, unit=None):
+        self.metrics.append((name, value, stage, unit))
+
+
+def test_thread_safe_run_logger_flush_and_close():
+    from src.observability import ThreadSafeRunLogger
+
+    real = _FakeRealLogger()
+    safe = ThreadSafeRunLogger(real)
+
+    safe.event("classify.pass", stage="classify", pass_index=1)
+    safe.metric("tok", 5, stage="classify", unit="count")
+    assert safe.flush() == 2
+    assert real.events == [
+        ("classify.pass", "classify", None, {"pass_index": 1})
+    ]
+    assert real.metrics == [("tok", 5, "classify", "count")]
+    assert safe.flush() == 0
+
+    safe.event("late.event", stage="notify")
+    assert safe.close() == 1
+    assert real.events[-1][0] == "late.event"
+
+    # After close events are dropped rather than lost after the final drain.
+    safe.event("after.close")
+    safe.metric("after.close.metric", 1)
+    assert safe.flush() == 0
+    assert real.events[-1][0] == "late.event"

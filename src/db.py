@@ -33,71 +33,261 @@ def _normalize_company_key(name: str | None) -> str:
     return s[:64]
 
 
+# Company and schema_version timestamps are stored in UTC using SQLite's
+# datetime('now') shape: 'YYYY-MM-DD HH:MM:SS'. Earlier builds mixed this
+# with naive-local Python datetime.now().isoformat() values ('...T...').
+DB_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Return the column names of `table` (empty set if it does not exist)."""
+    return {
+        str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _utc_now_db() -> str:
+    """Current UTC time in the same format as SQLite datetime('now')."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime(DB_TIMESTAMP_FORMAT)
+
+
+def _normalize_utc_timestamp(value: object) -> str | None:
+    """Normalize a stored timestamp to UTC 'YYYY-MM-DD HH:MM:SS', or None.
+
+    Values already in SQLite datetime('now') shape (space separator) are
+    treated as UTC and normalized lexically. Legacy Python
+    datetime.now().isoformat() values used a 'T' separator and were naive
+    local time; those are converted from local time to UTC. Unparseable
+    input returns None so callers can fall back.
+    """
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    if " " in s and "T" not in s:
+        try:
+            parsed = datetime.datetime.strptime(s, DB_TIMESTAMP_FORMAT)
+        except ValueError:
+            return None
+        return parsed.strftime(DB_TIMESTAMP_FORMAT)
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        # Legacy naive local timestamp.
+        dt = dt.astimezone()
+    return dt.astimezone(datetime.timezone.utc).strftime(DB_TIMESTAMP_FORMAT)
+
+
+def resolve_canonical_company_id(conn: sqlite3.Connection, company_id: int) -> int:
+    """Follow companies.merged_into_id chains to the active canonical company id.
+
+    Used by the alias fast path, store_job, and migrations so a soft-deleted
+    merge source can never be returned as a company id. A cycle (corrupt data)
+    or dangling parent stops the walk at the last valid row instead of looping;
+    a warning is logged for a cycle.
+    """
+    current = int(company_id)
+    last_valid = current
+    seen: set[int] = set()
+    while True:
+        if current in seen:
+            logger.warning(
+                "company %s has a merged_into_id cycle; stopping at %s",
+                company_id,
+                current,
+            )
+            return current
+        seen.add(current)
+        row = conn.execute(
+            "SELECT merged_into_id FROM companies WHERE id = ?",
+            (current,),
+        ).fetchone()
+        if row is None:
+            return last_valid
+        last_valid = current
+        merged_into = row[0]
+        if merged_into is None:
+            return current
+        current = int(merged_into)
+
+
+def company_key_for_id(conn: sqlite3.Connection, company_id: int) -> str | None:
+    """Return canonical companies.key for a company id, or None if missing."""
+    row = conn.execute(
+        "SELECT key FROM companies WHERE id = ?", (company_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row[0])
+
+
 def upsert_company(conn: sqlite3.Connection, name: str, job_id: str | None = None) -> int | None:
-    """Look up or insert a company by normalized key. Returns companies.id, or None if name is empty.
+    """Look up or insert a company by normalized key.
 
-    Alias resolution: if `name` is in `company_aliases`, return the aliased company_id directly
-    (no insert). Otherwise normalize and upsert by key, incrementing scrape_count.
+    Returns the active canonical ``companies.id``, or None if ``name`` is
+    empty/unnormalizable.
 
-    Persists both `key` (existing dedup column) and `normalized_name` (new search+merge surface).
+    Resolution order:
+      1. ``company_aliases.raw_name == name``: follow any ``merged_into_id``
+         chain (``resolve_canonical_company_id``) and repoint the alias at the
+         canonical row if needed. This prevents an alias created before a v8
+         merge from routing new scrapes back to the soft-deleted variant.
+      2. Normalized key already exists: follow a merge chain if that row was
+         merged (record ``name`` as an alias to the canonical parent); update
+         the existing row otherwise.
+      3. Auto-alias: an existing active company's key (length >= 3) is a
+         prefix of the candidate's normalized key. Uses ``substr`` rather than
+         LIKE so ``_``/``%`` inside keys are literals, not wildcards.
+      4. Insert a new company row.
+
+    ``scrape_count`` counts distinct job postings observed for the canonical
+    company. When ``job_id`` is provided (``store_job`` passes the job's
+    deterministic id) and that job row already exists, re-storing a duplicate
+    URL does not increment the counter. Direct callers that omit ``job_id``
+    count every call as an observation. The alias fast path increments exactly
+    like the other new-observation paths. ``last_seen_at`` is always refreshed
+    in UTC ``YYYY-MM-DD HH:MM:SS`` form; ``first_seen_at`` is set once on
+    insert and both are written with SQLite's UTC ``datetime('now')``.
+
+    Persists both ``key`` (dedup column) and ``normalized_name`` (search+merge
+    surface). Callers that need the canonical dedup key should read
+    ``company_key_for_id(conn, returned_id)``.
     """
     if not name:
         return None
+
+    # Only count a new posting observation. A duplicate store_job (same job id
+    # already in jobs) still refreshes last_seen_at but not scrape_count.
+    increment = 1
+    if job_id is not None:
+        existing_job = conn.execute(
+            "SELECT 1 FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if existing_job is not None:
+            increment = 0
+
+    last_seen_expr = (
+        "CASE WHEN first_seen_at IS NOT NULL "
+        "AND first_seen_at > datetime('now') "
+        "THEN first_seen_at ELSE datetime('now') END"
+    )
+
+    def _touch(cid: int) -> None:
+        if increment:
+            conn.execute(
+                f"UPDATE companies SET last_seen_at = {last_seen_expr}, "
+                "scrape_count = scrape_count + 1 WHERE id = ?",
+                (cid,),
+            )
+        else:
+            conn.execute(
+                f"UPDATE companies SET last_seen_at = {last_seen_expr} "
+                "WHERE id = ?",
+                (cid,),
+            )
+
     # Alias check first — wins over normalization.
     alias = conn.execute(
         "SELECT company_id FROM company_aliases WHERE raw_name = ?", (name,)
     ).fetchone()
     if alias:
-        conn.execute(
-            "UPDATE companies SET last_seen_at = datetime('now') WHERE id = ?",
-            (alias["company_id"],),
-        )
-        return int(alias["company_id"])
+        alias_cid = int(alias[0])
+        cid = resolve_canonical_company_id(conn, alias_cid)
+        if cid != alias_cid:
+            conn.execute(
+                "UPDATE company_aliases SET company_id = ? WHERE raw_name = ?",
+                (cid, name),
+            )
+        _touch(cid)
+        return cid
+
     # Normal path: upsert by normalized key.
     key = _normalize_company_key(name)
     if not key:
         return None
+
     # Auto-alias: if an existing company's normalized key (length>=3) is
     # a prefix of the candidate's normalized key, treat the candidate as a
     # variant of that existing company. Prevents e.g. "AIA Hong Kong and
     # Macau" from creating a new company row that bypasses a block on "AIA".
     # Longest-match wins to avoid premature short-prefix collisions. The
     # status != 'merged' guard avoids matching soft-deleted merge sources.
-    if key:
-        existing = conn.execute(
-            "SELECT id, key FROM companies "
-            "WHERE status != 'merged' AND length(key) >= 3 "
-            "AND ? LIKE key || '%' AND key != ? "
-            "ORDER BY length(key) DESC LIMIT 1",
-            (key, key),
-        ).fetchone()
-        if existing:
-            # Write the scraper's raw name as an alias so future scrapes hit
-            # the alias fast-path above instead of re-running prefix matching.
+    # substr(..., length(key)) = key treats '_' and '%' in keys literally;
+    # LIKE treated '_' as a single-character wildcard (a_b matched axb).
+    existing = conn.execute(
+        "SELECT id, key FROM companies "
+        "WHERE status != 'merged' AND length(key) >= 3 "
+        "AND substr(?, 1, length(key)) = key AND key != ? "
+        "ORDER BY length(key) DESC LIMIT 1",
+        (key, key),
+    ).fetchone()
+    if existing:
+        existing_cid = int(existing[0])
+        cid = resolve_canonical_company_id(conn, existing_cid)
+        # Write the scraper's raw name as an alias so future scrapes hit
+        # the alias fast-path above instead of re-running prefix matching.
+        conn.execute(
+            "INSERT INTO company_aliases (raw_name, company_id) VALUES (?, ?) "
+            "ON CONFLICT(raw_name) DO UPDATE SET company_id = excluded.company_id",
+            (name, cid),
+        )
+        _touch(cid)
+        return cid
+
+    # Key may already exist as a soft-deleted (merged) company row. Never
+    # return or mutate that row as if active; redirect to its canonical parent.
+    row = conn.execute(
+        "SELECT id, status FROM companies WHERE key = ?", (key,)
+    ).fetchone()
+    if row is not None:
+        row_id = int(row[0])
+        status = row[1]
+        if status == "merged":
+            canonical_id = resolve_canonical_company_id(conn, row_id)
+            if canonical_id != row_id:
+                conn.execute(
+                    "INSERT INTO company_aliases (raw_name, company_id) VALUES (?, ?) "
+                    "ON CONFLICT(raw_name) DO UPDATE SET company_id = excluded.company_id",
+                    (name, canonical_id),
+                )
+                _touch(canonical_id)
+                return canonical_id
+        # Active row (or a broken merge row with no parent): update in place.
+        if increment:
             conn.execute(
-                "INSERT OR IGNORE INTO company_aliases (raw_name, company_id) VALUES (?, ?)",
-                (name, int(existing["id"])),
+                f"UPDATE companies SET last_seen_at = {last_seen_expr}, "
+                "scrape_count = scrape_count + 1, name = ?, normalized_name = ? "
+                "WHERE id = ?",
+                (name, key, row_id),
             )
+        else:
             conn.execute(
-                "UPDATE companies SET last_seen_at = datetime('now'), "
-                "scrape_count = scrape_count + 1 WHERE id = ?",
-                (int(existing["id"]),),
+                f"UPDATE companies SET last_seen_at = {last_seen_expr}, "
+                "name = ?, normalized_name = ? WHERE id = ?",
+                (name, key, row_id),
             )
-            return int(existing["id"])
+        return row_id
+
     conn.execute(
         """
         INSERT INTO companies (name, key, normalized_name, first_seen_at, last_seen_at, scrape_count)
-        VALUES (?, ?, ?, datetime('now'), datetime('now'), 1)
-        ON CONFLICT(key) DO UPDATE SET
-            last_seen_at = datetime('now'),
-            scrape_count = scrape_count + 1,
-            name = excluded.name,
-            normalized_name = excluded.normalized_name
+        VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)
         """,
-        (name, key, key),
+        (name, key, key, increment),
     )
     row = conn.execute("SELECT id FROM companies WHERE key = ?", (key,)).fetchone()
-    return int(row["id"]) if row else None
+    return int(row[0]) if row else None
 
 
 def set_company_status(conn: sqlite3.Connection, company_id: int, action: str) -> bool:
@@ -270,23 +460,43 @@ def setup_database(db_path: str | Path) -> sqlite3.Connection:
 
 
 # Current schema version. Bump when adding a new migration.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 14
+
+# Must match src.observability.ORPHAN_RUN_TIMEOUT_MINUTES and
+# src.serve._RUN_STALE_MINUTES (45 minutes).
+_ORPHAN_RUN_TIMEOUT_MINUTES = 45
 
 
 def apply_v2_migrations(conn: sqlite3.Connection) -> None:
-    """Apply v2 schema additions to an existing connection.
+    """Apply v2-v14 schema additions to an existing connection.
 
     Tables added:
       - verdicts: one row per (job, pass) — audit trail for every LLM call.
       - decisions: aggregated outcome per (job, prompt_version).
       - runs: pipeline run history (observability).
+      - run_log: per-run structured event stream.
+      - state: small key-value store.
+      - companies / company_aliases: canonical company registry.
       - schema_version: tracks the current schema version.
 
     Columns added to jobs:
-      - user_note, user_note_at: manual feedback loop (replay command input).
+      - user_note, user_note_at: manual feedback loop.
+      - company_id, company_key (v4), run_id (v7),
+        application_status/applied_at/responded_at (v9), user_rating (v10),
+        notified_at (v11), notification_pending (v12).
 
-    All operations are idempotent (CREATE IF NOT EXISTS, ALTER TABLE wrapped
-    in suppress(OperationalError)). Safe to call on every setup.
+    Every version stamps itself in schema_version as it completes. Column
+    additions for v4/v7/v9/v10/v11/v12/v13 are gated on BOTH the version stamp
+    and PRAGMA table_info so a DB that is stamped but missing a column (hand
+    patched, older build, partial restore) recovers on the next run. All
+    operations are idempotent; safe to call on every setup, and a second call
+    on an already-migrated DB is a no-op.
+
+    Also adopts unfinished `runs` rows older than 45 minutes (matches the
+    observability/serve stale-run convention) as orphaned; finished runs and
+    rows that already carry an error are never touched. This is a small write,
+    so callers that want a strictly read-only open should use a `mode=ro`
+    SQLite URI instead of setup_database().
     """
     import contextlib
 
@@ -316,6 +526,7 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             reasoning TEXT,
             key_signals TEXT,
             red_flags TEXT,
+            violated_filters TEXT,
             prompt_version TEXT NOT NULL,
             model TEXT NOT NULL,
             seed INTEGER,
@@ -347,6 +558,7 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             rejection_reason TEXT,
             num_passes INTEGER,
             escalated INTEGER,
+            violated_filters TEXT,
             aggregated_at TEXT NOT NULL,
             FOREIGN KEY (job_id) REFERENCES jobs(id),
             UNIQUE (job_id, prompt_version)
@@ -400,13 +612,16 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_run_log_run_id ON run_log(run_id, elapsed_ms)"
     )
 
-    # Add user_note columns to jobs — manual feedback loop.
+    # Add user_note columns to jobs — manual feedback loop. Guard on actual
+    # columns so repeated setup_database() calls are a true no-op.
+    jobs_columns = _table_columns(conn, "jobs")
     for col, coldef in [
         ('user_note', 'TEXT'),
         ('user_note_at', 'TEXT'),
     ]:
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute(f'ALTER TABLE jobs ADD COLUMN {col} {coldef}')
+        if col not in jobs_columns:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(f'ALTER TABLE jobs ADD COLUMN {col} {coldef}')
 
     # v3 migration: status vocabulary change.
     # Old: 'active' (notified + approved), 'rejected', 'uncertain' (escalate/manual).
@@ -415,57 +630,84 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE jobs SET status='approved' WHERE status='active'")
     conn.execute("UPDATE jobs SET status='unknown' WHERE status='uncertain'")
 
-    # Adopt orphan runs: any runs row with finished_at IS NULL that
-    # started more than 1 hour ago means the daemon was killed mid-run
-    # (SIGKILL, OOM, machine reboot) without `RunTracker.__exit__` running.
-    # The UI would otherwise show those as 'running' forever.
+    # Adopt orphan runs: an unfinished runs row older than 45 minutes means
+    # the process died mid-run without RunTracker.__exit__ running. The UI
+    # would otherwise show it as 'running' until serve's stale window. The
+    # threshold matches src.observability.ORPHAN_RUN_TIMEOUT_MINUTES (45m).
     #
-    # Idempotent: only matches rows where error IS NULL too. Re-runs that
-    # already got an error from `RunTracker.__exit__` are not touched.
-    import datetime as _dt
-    one_hour_ago = (_dt.datetime.now() - _dt.timedelta(hours=1)).isoformat()
+    # Safe/conservative: only rows with finished_at IS NULL, error IS NULL, and
+    # started_at older than the cutoff are touched. Finished rows are never
+    # modified. Idempotent (a second pass matches nothing). Note the daemon
+    # also calls src.observability.reconcile_orphan_runs separately.
+    orphan_cutoff = (
+        datetime.datetime.now()
+        - datetime.timedelta(minutes=_ORPHAN_RUN_TIMEOUT_MINUTES)
+    ).isoformat()
     conn.execute(
         "UPDATE runs "
         "SET error = 'orphaned: process exited without closing the run', "
         "    finished_at = COALESCE(finished_at, ?) "
         "WHERE finished_at IS NULL "
         "  AND error IS NULL "
+        "  AND started_at IS NOT NULL "
         "  AND started_at < ?",
-        (_dt.datetime.now().isoformat(), one_hour_ago),
+        (datetime.datetime.now().isoformat(), orphan_cutoff),
     )
 
     # Generic key-value state table. Used for prune interval bookkeeping
     # (`state.prune.last_run_at`). Idempotent; safe on every setup.
     init_state_table(conn)
 
+    # Stamp v2 and v3 now that their (idempotent) work is done.
+    #
+    # These two stamps used to be missing, which meant `needs_v5` / `needs_v6`
+    # below were permanently true and the v5/v6 blocks re-ran on EVERY
+    # startup. v6 drops the `article` column, so on the second start its
+    # unguarded `UPDATE ... WHERE article = 'blacklist'` ran against a table
+    # that no longer had that column and raised
+    # "OperationalError: no such column: article" - a fresh database worked
+    # for exactly two startups and then the daemon could not start at all.
+    # The live database only escaped this because it carries stamps written by
+    # an older build. Stamp every version as it completes.
+    # applied_at is always UTC SQLite datetime('now'): 'YYYY-MM-DD HH:MM:SS'.
+    conn.executemany(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+        "VALUES (?, datetime('now'))",
+        [(2,), (3,)],
+    )
+
     # v4 migration: companies table + company_id/company_key on jobs.
-    # Check BEFORE recording v4 so we only run the backfill once.
+    # Check BEFORE recording v4 so we only run the backfill once, but also
+    # gate on the actual tables/columns so a stamped-but-missing-column DB
+    # recovers on the next setup_database().
     needs_v4 = conn.execute("SELECT 1 FROM schema_version WHERE version = 4").fetchone() is None
-    if needs_v4:
+    jobs_columns = _table_columns(conn, "jobs")
+    v4_missing_cols = not {"company_id", "company_key"} <= jobs_columns
+    if needs_v4 or not _table_exists(conn, "companies") or v4_missing_cols:
         conn.execute('''
             CREATE TABLE IF NOT EXISTS companies (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 name            TEXT    NOT NULL,
                 key             TEXT    NOT NULL UNIQUE,
-                article         TEXT    NOT NULL DEFAULT 'unknown'
-                                CHECK (article IN ('unknown','blacklist')),
                 scrape_count    INTEGER NOT NULL DEFAULT 0,
                 first_seen_at   TEXT,
                 last_seen_at    TEXT,
-                created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+                created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+                normalized_name TEXT,
+                status          TEXT    NOT NULL DEFAULT 'normal',
+                merged_into_id  INTEGER REFERENCES companies(id) ON DELETE SET NULL
             )
         ''')
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_companies_article ON companies(article)"
-        )
-        # Add columns to jobs; wrap in try/except for "duplicate column" idempotency.
-        import contextlib as _ctx
+        # Add only missing columns to jobs. Fresh v4 databases get the final
+        # base columns above; v6 adds nothing that already exists.
+        jobs_columns = _table_columns(conn, "jobs")
         for col, coldef in [
             ('company_id', "INTEGER REFERENCES companies(id) ON DELETE SET NULL"),
             ('company_key', "TEXT"),
         ]:
-            with _ctx.suppress(sqlite3.OperationalError):
-                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {coldef}")
+            if col not in jobs_columns:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {coldef}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_company_id ON jobs(company_id)"
         )
@@ -477,8 +719,9 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
         _backfill_companies_v4(conn)
         # Record v4 so the v5 block below knows v4 has run.
         conn.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-            (4, _dt.datetime.now().isoformat()),
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
+            (4,),
         )
 
     # v5: company_aliases table + recompute scrape_count from live jobs.
@@ -501,6 +744,11 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             "SELECT COUNT(*) FROM jobs WHERE jobs.company_id = companies.id"
             ")"
         )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
+            (5,),
+        )
     else:
         # DB might have v5 recorded but still has zero scrape_counts
         # (e.g. upgraded from an earlier buggy state). Re-compute is cheap
@@ -514,14 +762,23 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
     needs_v6 = conn.execute("SELECT 1 FROM schema_version WHERE version = 6").fetchone() is None
     if needs_v6:
         _apply_v6_migration(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
+            (6,),
+        )
 
-    # v7: jobs.run_id FK to runs + backfill.
+    # v7: jobs.run_id FK to runs + backfill. Gate on both the stamp and the
+    # column so a stamped DB missing run_id recovers.
     needs_v7 = conn.execute("SELECT 1 FROM schema_version WHERE version = 7").fetchone() is None
-    if needs_v7:
-        # Add column idempotently (wrap OperationalError for "duplicate column").
-        import contextlib as _ctx
-        with _ctx.suppress(sqlite3.OperationalError):
-            conn.execute("ALTER TABLE jobs ADD COLUMN run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL")
+    jobs_columns = _table_columns(conn, "jobs")
+    if needs_v7 or "run_id" not in jobs_columns:
+        if "run_id" not in jobs_columns:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN run_id INTEGER "
+                    "REFERENCES runs(id) ON DELETE SET NULL"
+                )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON jobs(run_id)")
         # Backfill: assign each historical job to the most recent run whose
         # [started_at, finished_at] window contains scraped_at. ORDER BY
@@ -536,7 +793,11 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             )
             WHERE run_id IS NULL
         """)
-        conn.execute("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, datetime('now'))", (7,))
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
+            (7,),
+        )
 
     # Consistency triggers removed (over-fired on reclassify path because
     # classify_and_persist writes decisions BEFORE updating jobs.gics_*).
@@ -577,8 +838,9 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
 
         # Walk every blocked company; for each, find sibling companies whose
         # normalized key starts with the blocked key but isn't itself
-        # blocked/merged. Repoint their jobs to the blocked parent, record an
-        # alias for the variant's raw name, and soft-delete the variant via
+        # blocked/merged. Repoint their jobs to the blocked parent, repoint
+        # every existing alias that referenced the variant, record an alias
+        # for the variant's raw name, and soft-delete the variant via
         # merged_into_id (audit column — keep the row, other data may still
         # reference it). Rows may be plain tuples here (the migrate CLI path
         # opens the connection without a Row factory) — same dual-access
@@ -592,11 +854,14 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             pkey = parent[2] if isinstance(parent, tuple) else parent["key"]
             if not pkey or len(pkey) < 3:
                 continue
+            # substr() instead of LIKE so '_'/'%' in a key are literal
+            # characters, not SQL wildcards (blocked 'a_b' must not swallow
+            # 'axb'). Match variant keys that begin with pkey.
             variants = conn.execute(
                 "SELECT id, name FROM companies "
                 "WHERE status NOT IN ('blocked','merged') "
-                "AND key != ? AND key LIKE ? || '%'",
-                (pkey, pkey),
+                "AND key != ? AND substr(key, 1, length(?)) = ?",
+                (pkey, pkey, pkey),
             ).fetchall()
             for v in variants:
                 vid = int(v[0] if isinstance(v, tuple) else v["id"])
@@ -606,9 +871,16 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
                     "UPDATE jobs SET company_id = ?, company_key = ? WHERE company_id = ?",
                     (pid, pkey, vid),
                 )
-                # Record the alias for future scrapes.
+                # Any existing alias that pointed at the variant must follow
+                # the merge to the blocked parent too.
                 conn.execute(
-                    "INSERT OR IGNORE INTO company_aliases (raw_name, company_id) VALUES (?, ?)",
+                    "UPDATE company_aliases SET company_id = ? WHERE company_id = ?",
+                    (pid, vid),
+                )
+                # Record/refresh the alias for future scrapes.
+                conn.execute(
+                    "INSERT INTO company_aliases (raw_name, company_id) VALUES (?, ?) "
+                    "ON CONFLICT(raw_name) DO UPDATE SET company_id = excluded.company_id",
                     (vname, pid),
                 )
                 # Soft-delete the variant via merged_into_id (audit column).
@@ -633,21 +905,27 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
         )
         logger.info(f"v8 backfill: merged {merged_count} variant rows into blocked parents, reconciled leaked jobs")
         conn.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-            (8, _dt.datetime.now().isoformat()),
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
+            (8,),
         )
 
     # v9: application status — user-driven lifecycle (none|applied|rejected|offered|ghosted).
     # Tracked applications are protected from prune (see prune_per_status).
+    # Gate on both the stamp and the actual columns so a stamped DB missing
+    # any of these columns (partial restore/hand patch) recovers.
     needs_v9 = conn.execute("SELECT 1 FROM schema_version WHERE version = 9").fetchone() is None
-    if needs_v9:
-        import contextlib as _ctx
-        for _col, _coldef in [
-            ('application_status', "TEXT DEFAULT 'none'"),
-            ('applied_at', "TEXT"),
-            ('responded_at', "TEXT"),
-        ]:
-            with _ctx.suppress(sqlite3.OperationalError):
+    jobs_columns = _table_columns(conn, "jobs")
+    v9_missing_cols = [
+        col for col in ("application_status", "applied_at", "responded_at")
+        if col not in jobs_columns
+    ]
+    if needs_v9 or v9_missing_cols:
+        for _col in v9_missing_cols:
+            _coldef = (
+                "TEXT DEFAULT 'none'" if _col == "application_status" else "TEXT"
+            )
+            with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {_col} {_coldef}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_application_status "
@@ -658,7 +936,8 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             "ON jobs(applied_at)"
         )
         conn.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, datetime('now'))",
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
             (9,),
         )
 
@@ -666,19 +945,21 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
     # The value is currently not consumed by any pipeline stage; it's a
     # user-controlled annotation for future filtering/ranking.
     needs_v10 = conn.execute("SELECT 1 FROM schema_version WHERE version = 10").fetchone() is None
-    if needs_v10:
-        import contextlib as _ctx
-        with _ctx.suppress(sqlite3.OperationalError):
-            conn.execute(
-                "ALTER TABLE jobs ADD COLUMN user_rating TEXT "
-                "CHECK (user_rating IS NULL OR user_rating IN ('up', 'down'))"
-            )
+    jobs_columns = _table_columns(conn, "jobs")
+    if needs_v10 or "user_rating" not in jobs_columns:
+        if "user_rating" not in jobs_columns:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN user_rating TEXT "
+                    "CHECK (user_rating IS NULL OR user_rating IN ('up', 'down'))"
+                )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_user_rating "
             "ON jobs(user_rating)"
         )
         conn.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, datetime('now'))",
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
             (10,),
         )
 
@@ -701,10 +982,166 @@ def apply_v2_migrations(conn: sqlite3.Connection) -> None:
             (11,),
         )
 
+    # v12: notification_pending — 1 while an approved notification is waiting
+    # to be delivered: held because its body is empty (a throttled page read
+    # left no description), or left behind by a failed Telegram send. The
+    # deferred-delivery pass selects only these rows; without the marker it
+    # would also pick up historical approved/notified=0 rows that predate the
+    # queue and send months-old postings.
+    needs_v12 = conn.execute("SELECT 1 FROM schema_version WHERE version = 12").fetchone() is None
+    jobs_columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if needs_v12 or "notification_pending" not in jobs_columns:
+        import contextlib as _ctx
+        with _ctx.suppress(sqlite3.OperationalError):
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN notification_pending INTEGER DEFAULT 0"
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, datetime('now'))",
+            (12,),
+        )
+
+    # v13: custom-filter violations — JSON array of {index, rule, evidence}
+    # on both verdicts (per-pass) and decisions (merged). Gated on the stamp
+    # AND on each table's columns so a DB stamped v13 but missing a column
+    # (e.g. created by an older build) still recovers.
+    needs_v13 = conn.execute("SELECT 1 FROM schema_version WHERE version = 13").fetchone() is None
+    verdict_cols = {row[1] for row in conn.execute("PRAGMA table_info(verdicts)").fetchall()}
+    decision_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+    if (
+        needs_v13
+        or "violated_filters" not in verdict_cols
+        or "violated_filters" not in decision_cols
+    ):
+        import contextlib as _ctx
+        if "violated_filters" not in verdict_cols:
+            with _ctx.suppress(sqlite3.OperationalError):
+                conn.execute("ALTER TABLE verdicts ADD COLUMN violated_filters TEXT")
+        if "violated_filters" not in decision_cols:
+            with _ctx.suppress(sqlite3.OperationalError):
+                conn.execute("ALTER TABLE decisions ADD COLUMN violated_filters TEXT")
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, datetime('now'))",
+            (13,),
+        )
+
+    # v14: data repair — canonical company resolution and timestamp
+    # normalization. No new columns.
+    #
+    # Older DBs can have:
+    #   - company_aliases rows still pointing at a soft-deleted (merged)
+    #     variant instead of its active parent (the v8 forward fix only
+    #     repointed aliases during that migration; pre-existing rows and
+    #     manuals merged chains remained);
+    #   - jobs.company_id pointing at a merged row, or jobs.company_key holding
+    #     the raw normalized variant key instead of companies.key;
+    #   - companies.first_seen_at/last_seen_at mixing SQLite UTC
+    #     "YYYY-MM-DD HH:MM:SS" with legacy naive-local ISO "YYYY-MM-DDTHH:MM:SS";
+    #   - schema_version.applied_at mixing the same two shapes.
+    #
+    # Runs once (stamped v14) and is idempotent. Loop guards in
+    # resolve_canonical_company_id keep corrupt merge cycles safe.
+    needs_v14 = conn.execute("SELECT 1 FROM schema_version WHERE version = 14").fetchone() is None
+    if needs_v14:
+        # Repoint jobs and aliases off every merged company row.
+        merged_rows = conn.execute(
+            "SELECT id FROM companies "
+            "WHERE status = 'merged' OR merged_into_id IS NOT NULL"
+        ).fetchall()
+        for row in merged_rows:
+            old_id = int(row[0])
+            canonical_id = resolve_canonical_company_id(conn, old_id)
+            if canonical_id == old_id:
+                continue
+            canonical_key = company_key_for_id(conn, canonical_id)
+            conn.execute(
+                "UPDATE company_aliases SET company_id = ? WHERE company_id = ?",
+                (canonical_id, old_id),
+            )
+            if canonical_key is not None:
+                conn.execute(
+                    "UPDATE jobs SET company_id = ?, company_key = ? "
+                    "WHERE company_id = ?",
+                    (canonical_id, canonical_key, old_id),
+                )
+        # Follow multi-hop chains for aliases (alias -> merged -> merged ->
+        # active parent) and repoint directly at the terminal active company.
+        for row in conn.execute(
+            "SELECT raw_name, company_id FROM company_aliases"
+        ).fetchall():
+            raw_name = row[0]
+            old_id = int(row[1])
+            canonical_id = resolve_canonical_company_id(conn, old_id)
+            if canonical_id != old_id:
+                conn.execute(
+                    "UPDATE company_aliases SET company_id = ? WHERE raw_name = ?",
+                    (canonical_id, raw_name),
+                )
+        # Make jobs.company_key match the canonical company key for every
+        # active company (covers raw variant keys written before store_job
+        # fetched the resolved key).
+        conn.execute(
+            "UPDATE jobs SET company_key = ("
+            "  SELECT companies.key FROM companies "
+            "  WHERE companies.id = jobs.company_id"
+            ") "
+            "WHERE company_id IS NOT NULL "
+            "  AND EXISTS ("
+            "    SELECT 1 FROM companies "
+            "    WHERE companies.id = jobs.company_id "
+            "      AND companies.status != 'merged' "
+            "      AND COALESCE(jobs.company_key, '') != companies.key"
+            "  )"
+        )
+        # Normalize company timestamps to UTC 'YYYY-MM-DD HH:MM:SS' and
+        # enforce last_seen_at >= first_seen_at.
+        now_utc = _utc_now_db()
+        for row in conn.execute(
+            "SELECT id, first_seen_at, last_seen_at, created_at FROM companies"
+        ).fetchall():
+            cid = int(row[0])
+            first_raw, last_raw, created_raw = row[1], row[2], row[3]
+            first = _normalize_utc_timestamp(first_raw)
+            last = _normalize_utc_timestamp(last_raw)
+            if first is None and last is None:
+                created = _normalize_utc_timestamp(created_raw) or now_utc
+                first = created
+                last = created
+            elif first is None:
+                first = last
+            elif last is None:
+                last = first
+            if first is not None and last is not None and last < first:
+                last = first
+            if first != first_raw or last != last_raw:
+                conn.execute(
+                    "UPDATE companies SET first_seen_at = ?, last_seen_at = ? "
+                    "WHERE id = ?",
+                    (first, last, cid),
+                )
+        # Normalize schema_version.applied_at to the same UTC format.
+        for row in conn.execute(
+            "SELECT version, applied_at FROM schema_version"
+        ).fetchall():
+            version = int(row[0])
+            raw = row[1]
+            normalized = _normalize_utc_timestamp(raw)
+            if normalized is not None and normalized != raw:
+                conn.execute(
+                    "UPDATE schema_version SET applied_at = ? WHERE version = ?",
+                    (normalized, version),
+                )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, datetime('now'))",
+            (14,),
+        )
+
     # Record this migration. INSERT OR IGNORE so re-running is a no-op.
     conn.execute(
-        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-        (SCHEMA_VERSION, _dt.datetime.now().isoformat()),
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+        "VALUES (?, datetime('now'))",
+        (SCHEMA_VERSION,),
     )
     conn.commit()
 
@@ -718,7 +1155,8 @@ def _apply_v6_migration(conn: sqlite3.Connection) -> None:
     3. Add status column, migrate from article values, drop article column + index.
     4. Add status CHECK trigger pair (replaces inline CHECK).
     5. Add decision–job consistency triggers (gics_code + confidence).
-    6. Rename rejection_reason 'company_blacklisted' → 'company_blocked' in decisions (verdicts has no rejection_reason column).
+    6. Rename rejection_reason 'company_blacklisted' → 'company_blocked' in
+       decisions (verdicts has no rejection_reason column).
 
     Uses ALTER TABLE wrapped in try/except for "duplicate column" idempotency.
     DROP COLUMN requires SQLite 3.35+ (2021-03-12). Wrapped in try/except.
@@ -761,23 +1199,35 @@ def _apply_v6_migration(conn: sqlite3.Connection) -> None:
             "ALTER TABLE companies ADD COLUMN status TEXT NOT NULL DEFAULT 'normal'"
         )
     # 3b. Migrate values from article → status.
-    conn.execute(
-        "UPDATE companies SET status = CASE "
-        "WHEN article = 'blacklist' THEN 'blocked' "
-        "ELSE 'normal' END "
-        "WHERE status = 'normal' AND article IS NOT NULL"
-    )
-    # Simpler unconditional update for first-time migration (safe because
-    # status default is 'normal' and we only ever had 'unknown'/'blacklist').
-    conn.execute(
-        "UPDATE companies SET status = 'blocked' WHERE article = 'blacklist' AND status != 'blocked'"
-    )
-    # 3c. Drop article column (SQLite 3.35+).
-    with _ctx.suppress(sqlite3.OperationalError):
-        conn.execute("ALTER TABLE companies DROP COLUMN article")
-    # 3d. Drop the article index too.
+    #
+    # Guard on the column existing: a database can already be past the point
+    # where `article` was dropped (the DROP below fails silently while the
+    # column still carries its own CHECK constraint, and succeeds on the next
+    # pass). Without this guard the UPDATE raised
+    # "no such column: article" and setup_database() failed outright.
+    company_columns = {row[1] for row in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    if "article" in company_columns:
+        conn.execute(
+            "UPDATE companies SET status = CASE "
+            "WHEN article = 'blacklist' THEN 'blocked' "
+            "ELSE 'normal' END "
+            "WHERE status = 'normal' AND article IS NOT NULL"
+        )
+        # Simpler unconditional update for first-time migration (safe because
+        # status default is 'normal' and we only ever had 'unknown'/'blacklist').
+        conn.execute(
+            "UPDATE companies SET status = 'blocked' WHERE article = 'blacklist' AND status != 'blocked'"
+        )
+    # 3c. Drop the article index BEFORE the column: SQLite refuses to drop a
+    #     column that an index still references ("error in index
+    #     idx_companies_article after drop column: no such column: article"),
+    #     and the failure used to be swallowed, leaving a vestigial `article`
+    #     column on every freshly created database.
     with _ctx.suppress(sqlite3.OperationalError):
         conn.execute("DROP INDEX IF EXISTS idx_companies_article")
+    # 3d. Drop article column (SQLite 3.35+).
+    with _ctx.suppress(sqlite3.OperationalError):
+        conn.execute("ALTER TABLE companies DROP COLUMN article")
 
     # 4. Status CHECK trigger pair (replaces inline CHECK constraint).
     conn.execute(
@@ -823,6 +1273,9 @@ def _backfill_companies_v4(conn: sqlite3.Connection) -> None:
     Idempotent: INSERT OR IGNORE on the companies table, and UPDATE only
     touches jobs.company_id / company_key columns. Safe to run on an
     already-populated DB — no duplicates created, no rows clobbered.
+
+    Timestamps are normalized to UTC SQLite format ('YYYY-MM-DD HH:MM:SS') so
+    backfilled companies match upsert_company()'s datetime('now') writes.
     """
     # Build (name, key, first_seen_at, last_seen_at) over existing jobs.
     rows = conn.execute(
@@ -838,22 +1291,51 @@ def _backfill_companies_v4(conn: sqlite3.Connection) -> None:
     ).fetchall()
     if not rows:
         return
+    # The v4 table may predate v6's normalized_name / merged_into_id columns,
+    # and the aliases table may predate v5. Handle old and recovered DBs.
+    company_columns = _table_columns(conn, "companies")
+    has_normalized = "normalized_name" in company_columns
+    has_merged = "merged_into_id" in company_columns
+    has_aliases = _table_exists(conn, "company_aliases")
     payload = []
     for r in rows:
         # Rows may be sqlite3.Row or tuple (depends on conn.row_factory).
         name = r[0]
-        first_seen = r[1]
-        last_seen = r[2]
+        first_seen_raw = r[1]
+        last_seen_raw = r[2]
         key = _normalize_company_key(name)
         if not key:
             continue
-        payload.append((name, key, first_seen or last_seen, last_seen or first_seen))
-    for name, key, first_seen, last_seen in payload:
-        conn.execute(
-            "INSERT OR IGNORE INTO companies (name, key, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?)",
-            (name, key, first_seen, last_seen),
-        )
+        first_seen = _normalize_utc_timestamp(first_seen_raw)
+        last_seen = _normalize_utc_timestamp(last_seen_raw)
+        if first_seen is None and last_seen is None:
+            now_utc = _utc_now_db()
+            first_seen = now_utc
+            last_seen = now_utc
+        elif first_seen is None:
+            first_seen = last_seen
+        elif last_seen is None:
+            last_seen = first_seen
+        if first_seen is not None and last_seen is not None and last_seen < first_seen:
+            last_seen = first_seen
+        payload.append((name, key, first_seen, last_seen, key))
+    for name, key, first_seen, last_seen, normalized in payload:
+        if has_normalized:
+            conn.execute(
+                "INSERT OR IGNORE INTO companies "
+                "(name, key, normalized_name, first_seen_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (name, key, normalized, first_seen, last_seen),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO companies "
+                "(name, key, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?)",
+                (name, key, first_seen, last_seen),
+            )
     # Set company_id / company_key on every job that has a non-empty key.
+    # On a recovery run over a later-version DB, follow aliases/merged chains
+    # and store the canonical company key when those columns/tables exist.
     jobs = conn.execute(
         "SELECT id, company FROM jobs WHERE company IS NOT NULL AND TRIM(company) <> ''"
     ).fetchall()
@@ -863,12 +1345,27 @@ def _backfill_companies_v4(conn: sqlite3.Connection) -> None:
         key = _normalize_company_key(company)
         if not key:
             continue
-        row = conn.execute("SELECT id FROM companies WHERE key = ?", (key,)).fetchone()
-        if row is None:
-            continue
+        cid: int | None = None
+        if has_aliases:
+            alias = conn.execute(
+                "SELECT company_id FROM company_aliases WHERE raw_name = ?",
+                (company,),
+            ).fetchone()
+            if alias is not None:
+                cid = int(alias[0])
+        if cid is None:
+            row = conn.execute(
+                "SELECT id FROM companies WHERE key = ?", (key,)
+            ).fetchone()
+            if row is None:
+                continue
+            cid = int(row[0])
+        if has_merged:
+            cid = resolve_canonical_company_id(conn, cid)
+        canonical_key = company_key_for_id(conn, cid) or key
         conn.execute(
             "UPDATE jobs SET company_id = ?, company_key = ? WHERE id = ?",
-            (row[0], key, jid),
+            (cid, canonical_key, jid),
         )
 
 
@@ -885,14 +1382,26 @@ def reject_and_remove(conn: sqlite3.Connection, job: dict, reason: str, detail: 
 
 
 def store_job(conn: sqlite3.Connection, job: dict) -> bool:
-    """Store a single job. Returns True if stored (new), False if duplicate."""
+    """Store a single job. Returns True if stored (new), False if duplicate.
+
+    Attaches the resolved canonical ``company_id`` and ``company_key`` (the
+    active canonical company's key, not merely the raw normalized scrape name)
+    so company dedup, block gates, and notification dedup all operate on the
+    same identifier. Passing the deterministic job id to upsert_company()
+    prevents duplicate store_job calls for the same URL from incrementing
+    ``companies.scrape_count``.
+    """
     jid = job_id(job.get('url', ''))
-    # Look up or insert a company row and attach company_id + company_key.
+    # Look up or insert a company row and attach canonical company_id + key.
     name = job.get("company", "") or ""
-    cid = upsert_company(conn, name)
+    cid = upsert_company(conn, name, job_id=jid)
     if cid is not None:
         job["company_id"] = cid
-        job["company_key"] = _normalize_company_key(name)
+        canonical_key = company_key_for_id(conn, cid)
+        job["company_key"] = (
+            canonical_key if canonical_key is not None
+            else _normalize_company_key(name)
+        )
     else:
         job["company_id"] = None
         job["company_key"] = ""
@@ -1012,9 +1521,10 @@ def set_application_status(
     ).fetchone()
     if current is None:
         return False, "job not found"
-    current = current[0] if current[0] is not None else "none"
+    # Keep the row: indexing a string here would yield single characters
+    # instead of the date columns (see set_application_dates for the pattern).
+    current_status = current[0] if current[0] is not None else "none"
     current_applied = current[1]
-    current_responded = current[2]
 
     now_iso = datetime.date.today().isoformat()
 
@@ -1037,7 +1547,7 @@ def set_application_status(
         # after the auto-sweep promoted the job). For 'ghosted' we keep
         # the original applied_at (the user may want to know how long ago
         # they first applied).
-        if current not in ("applied", "ghosted"):
+        if current_status not in ("applied", "ghosted"):
             return False, "invalid transition"
         # The applied_at to preserve: existing > caller-supplied > now.
         preserve_applied = current_applied or applied_at_iso
@@ -1050,7 +1560,7 @@ def set_application_status(
             (target, responded_at_iso, preserve_applied, job_id_str),
         )
     elif target == "ghosted":
-        if current != "applied":
+        if current_status != "applied":
             return False, "invalid transition"
         # Do NOT touch responded_at — ghosted means no human response.
         conn.execute(
@@ -1076,10 +1586,11 @@ def set_application_dates(
 ) -> tuple[bool, str]:
     """Update `applied_at` and/or `responded_at` on a job without changing state.
 
-    Used by the /jobs/{id}/application/dates POST route. Does NOT validate the
-    job's current state — any job can have its dates edited. Empty string for
-    either argument means "clear this column to NULL". None means "leave this
-    column unchanged".
+    Reachable from code and tests only: unlike the DB helpers' older docs
+    implied, src/serve.py exposes no /jobs/{id}/application/dates route in this
+    build. Does NOT validate the job's current state — any job can have its
+    dates edited. Empty string for either argument means "clear this column to
+    NULL". None means "leave this column unchanged".
 
     Returns (True, 'ok') on success, (False, reason) otherwise. Reasons:
       - 'job not found': no row with that id.
@@ -1207,23 +1718,33 @@ def prune_per_status(
     """Delete jobs by per-status retention cutoff.
 
     Rules:
-      - `approved` rows are deleted when `scraped_at < now - approved_days`.
-        Jobs that have been notified (the user's inbox) are always kept.
-      - `rejected` rows are deleted when `scraped_at < now - rejected_days`.
-      - `unknown` rows are deleted when `scraped_at < now - unknown_days`.
+      - `notified = 1` rows are NEVER deleted, for any status (approved,
+        rejected, unknown, or legacy). The user's inbox/history is preserved
+        even if a rejected or review/digest row was notified. Rows with
+        notified NULL are treated like notified = 0.
+      - Any row with `application_status` other than NULL/'none' is protected
+        regardless of status or age (tracked application).
+      - `approved` rows are deleted when notified=0, untracked, and
+        `scraped_at < now - approved_days`.
+      - `rejected` rows are deleted under the same conditions with
+        `rejected_days`.
+      - `unknown` rows are deleted under the same conditions with
+        `unknown_days`.
       - Any status not listed (legacy `active`/`uncertain`) gets the
-        `unknown_days` cutoff so they don't accidentally become permanent.
-        All per-status knobs share the same contract: `-1` never prunes,
+        `unknown_days` cutoff with the same notified/application exemptions so
+        leaked legacy rows do not become permanent. Its `verdicts`/`decisions`
+        children are cascaded before the job delete just like the listed
+        statuses.
+      - All per-status knobs share the same contract: `-1` never prunes,
         `0` deletes immediately, `N > 0` keeps the last N days.
       - Orphan `verdicts`/`decisions` rows (whose `job_id` no longer
-        references an existing job — e.g. left behind by manual deletes
-        via the reclassify/replay routes) are swept at the end so the
-        audit trail doesn't grow without bound. 0 is a valid value for
-        any of the day knobs (documented: "delete immediately").
+        references an existing job — e.g. left behind by manual SQL deletes
+        or future routes) are swept at the end so the audit trail doesn't
+        grow without bound.
 
-    Dependent rows (`verdicts`, `decisions`) for jobs in each cutoff
-    slice are deleted before the job itself so the FK constraint on
-    `jobs.id` doesn't reject the DELETE.
+    Dependent rows (`verdicts`, `decisions`) for jobs in each cutoff slice are
+    deleted before the job itself so the FK constraint on `jobs.id` doesn't
+    reject the DELETE.
 
     Returns a dict of `{status: deleted_count}` (jobs only; verdicts and
     decisions deletions are reported separately as `verdicts_swept` and
@@ -1238,21 +1759,8 @@ def prune_per_status(
     # placeholder list plus any fixed args we add later.
     _BATCH = 500
 
-    def _delete_jobs_with_deps(status: str, cutoff_iso: str) -> int:
-        """Delete `verdicts` and `decisions` for jobs in this slice, then
-        delete the jobs. Returns job count deleted.
-
-        Tracked applications are protected: excludes rows whose
-        application_status is non-null and not 'none'.
-        """
-        cur = conn.execute(
-            "SELECT id FROM jobs WHERE status = ? AND scraped_at < ? "
-            "AND (application_status IS NULL OR application_status = 'none')",
-            (status, cutoff_iso),
-        )
-        ids = [row[0] for row in cur.fetchall()]
-        if not ids:
-            return 0
+    def _delete_job_ids(ids: list[str]) -> int:
+        """Cascade verdicts/decisions then delete the job ids in batches."""
         for start in range(0, len(ids), _BATCH):
             chunk = ids[start:start + _BATCH]
             placeholders = ",".join("?" for _ in chunk)
@@ -1269,6 +1777,29 @@ def prune_per_status(
                 chunk,
             )
         return len(ids)
+
+    def _select_and_delete(where_sql: str, params: list[Any]) -> int:
+        cur = conn.execute(f"SELECT id FROM jobs WHERE {where_sql}", params)
+        ids = [str(row[0]) for row in cur.fetchall()]
+        if not ids:
+            return 0
+        return _delete_job_ids(ids)
+
+    _PROTECTED = (
+        "COALESCE(notified, 0) = 0 "
+        "AND (application_status IS NULL OR application_status = 'none')"
+    )
+
+    def _delete_jobs_with_deps(status: str, cutoff_iso: str) -> int:
+        """Delete `verdicts` and `decisions` for jobs in this slice, then
+        delete the jobs. Returns job count deleted.
+
+        Notified rows (inbox/history) and tracked applications are protected.
+        """
+        return _select_and_delete(
+            "status = ? AND scraped_at < ? AND " + _PROTECTED,
+            [status, cutoff_iso],
+        )
 
     def _delete_approved(days: int) -> int:
         # Keep notified=1 jobs forever; they're the user's inbox.
@@ -1279,33 +1810,10 @@ def prune_per_status(
             cutoff_iso = now.isoformat()
         else:
             cutoff_iso = (now - datetime.timedelta(days=days)).isoformat()
-        cur = conn.execute(
-            "SELECT id FROM jobs "
-            "WHERE status = 'approved' "
-            "  AND notified = 0 "
-            "  AND scraped_at < ? "
-            "  AND (application_status IS NULL OR application_status = 'none')",
-            (cutoff_iso,),
+        return _select_and_delete(
+            "status = 'approved' AND scraped_at < ? AND " + _PROTECTED,
+            [cutoff_iso],
         )
-        ids = [row[0] for row in cur.fetchall()]
-        if not ids:
-            return 0
-        for start in range(0, len(ids), _BATCH):
-            chunk = ids[start:start + _BATCH]
-            placeholders = ",".join("?" for _ in chunk)
-            conn.execute(
-                f"DELETE FROM verdicts WHERE job_id IN ({placeholders})",
-                chunk,
-            )
-            conn.execute(
-                f"DELETE FROM decisions WHERE job_id IN ({placeholders})",
-                chunk,
-            )
-            conn.execute(
-                f"DELETE FROM jobs WHERE id IN ({placeholders})",
-                chunk,
-            )
-        return len(ids)
 
     if approved_days >= 0:
         deleted["approved"] = _delete_approved(approved_days)
@@ -1323,28 +1831,25 @@ def prune_per_status(
         deleted["unknown"] = _delete_jobs_with_deps("unknown", cutoff_iso)
     # Legacy statuses (pre-v3 schema) get unknown's cutoff so they don't
     # leak. Honors the same contract as the per-status knobs: -1 never
-    # prunes, 0 deletes immediately, N keeps the last N days. Safe to call
-    # repeatedly: once migrated, no rows match.
+    # prunes, 0 deletes immediately, N keeps the last N days. Deps are
+    # cascaded through _select_and_delete (the old raw DELETE could trigger
+    # a FK error). Safe to call repeatedly: once migrated, no rows match.
     if unknown_days >= 0:
         legacy_cutoff_iso = (
             now.isoformat()
             if unknown_days == 0
             else (now - datetime.timedelta(days=unknown_days)).isoformat()
         )
-        cur = conn.execute(
-            "DELETE FROM jobs "
-            "WHERE status NOT IN ('approved', 'rejected', 'unknown') "
-            "  AND scraped_at < ? "
-            "  AND (application_status IS NULL OR application_status = 'none')",
-            (legacy_cutoff_iso,),
+        deleted["legacy"] = _select_and_delete(
+            "status NOT IN ('approved', 'rejected', 'unknown') "
+            "AND scraped_at < ? AND " + _PROTECTED,
+            [legacy_cutoff_iso],
         )
-        deleted["legacy"] = int(cur.rowcount or 0)
 
     # Sweep orphan verdicts/decisions (rows whose job_id no longer
     # references an existing job). These accumulate when jobs are
-    # deleted by routes other than prune (e.g. reclassify, replay,
-    # backfill). Cheap (indexed on job_id) and keeps the audit trail
-    # bounded.
+    # deleted outside prune (manual SQL, future routes). Cheap (indexed
+    # on job_id) and keeps the audit trail bounded.
     cur = conn.execute(
         "DELETE FROM verdicts WHERE job_id NOT IN (SELECT id FROM jobs)"
     )
@@ -1497,8 +2002,8 @@ def save_verdict(conn: sqlite3.Connection, job_id_str: str, verdict) -> None:
             (job_id, pass_number, fit, fit_confidence, role_relevant,
              role_type, seniority, gics_code, gics_confidence,
              location_format_match, reasoning, key_signals, red_flags,
-             prompt_version, model, seed, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             violated_filters, prompt_version, model, seed, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (job_id, pass_number, prompt_version) DO UPDATE SET
             fit = excluded.fit,
             fit_confidence = excluded.fit_confidence,
@@ -1511,6 +2016,7 @@ def save_verdict(conn: sqlite3.Connection, job_id_str: str, verdict) -> None:
             reasoning = excluded.reasoning,
             key_signals = excluded.key_signals,
             red_flags = excluded.red_flags,
+            violated_filters = excluded.violated_filters,
             model = excluded.model,
             seed = excluded.seed,
             created_at = excluded.created_at
@@ -1530,6 +2036,12 @@ def save_verdict(conn: sqlite3.Connection, job_id_str: str, verdict) -> None:
             verdict.reasoning,
             _json.dumps(list(verdict.key_signals)) if verdict.key_signals else None,
             _json.dumps(list(verdict.red_flags)) if verdict.red_flags else None,
+            _json.dumps(
+                [v.model_dump() for v in verdict.violated_filters],
+                ensure_ascii=False,
+            )
+            if getattr(verdict, "violated_filters", None)
+            else None,
             verdict.prompt_version,
             verdict.model,
             verdict.seed,
@@ -1567,13 +2079,16 @@ def save_decision(
     Raises:
         sqlite3.IntegrityError: if job_id_str has no parent jobs row.
     """
+    import json as _json
+
     conn.execute(
         '''
         INSERT INTO decisions
             (job_id, prompt_version, model, outcome, aggregated_fit,
              aggregated_gics_code, aggregated_role_relevant, confidence,
-             rejection_reason, num_passes, escalated, aggregated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             rejection_reason, num_passes, escalated, violated_filters,
+             aggregated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (job_id, prompt_version) DO UPDATE SET
             model = excluded.model,
             outcome = excluded.outcome,
@@ -1584,6 +2099,7 @@ def save_decision(
             rejection_reason = excluded.rejection_reason,
             num_passes = excluded.num_passes,
             escalated = excluded.escalated,
+            violated_filters = excluded.violated_filters,
             aggregated_at = excluded.aggregated_at
         ''',
         (
@@ -1599,6 +2115,12 @@ def save_decision(
             decision.rejection_reason,
             decision.num_passes,
             int(decision.escalated),
+            _json.dumps(
+                [v.model_dump() for v in decision.violated_filters],
+                ensure_ascii=False,
+            )
+            if getattr(decision, "violated_filters", None)
+            else None,
             datetime.datetime.now().isoformat(),
         ),
     )

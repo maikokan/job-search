@@ -118,6 +118,7 @@ data/*.db-shm
 data/*.db-wal
 data/*.db.bak
 data/.last_unknowns_digest.json
+data/.last_review_digest.json
 data/.run_status.json
 logs/*.log
 
@@ -131,3 +132,6 @@ config/local.yaml
 
 # OpenCode session notes (kept readable to OpenCode via .ignore)
 .slim/deepwork/
+
+# Local OpenChamber workspace state
+.openchamber/

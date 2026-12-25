@@ -61,13 +61,13 @@ mkdir -p "$COMPLETIONS_DIR"
 cat > "$COMPLETIONS_DIR/job-search" <<'COMPLETIONS'
 _job_search_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
-    local commands="daemon run status migrate serve"
+    local commands="daemon run replay status migrate logs vacuum serve"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
     elif [ "$COMP_CWORD" -eq 2 ]; then
         case "${COMP_WORDS[1]}" in
             run)
-                COMPREPLY=($(compgen -W "--hours-old --limit --no-ai --dry-run --backfill --max-llm-calls --config" -- "$cur"))
+                COMPREPLY=($(compgen -W "--hours-old --limit --no-ai --dry-run --backfill --max-llm-calls --config --db-path" -- "$cur"))
                 ;;
             daemon)
                 COMPREPLY=($(compgen -W "--host --port --config --interval-seconds" -- "$cur"))

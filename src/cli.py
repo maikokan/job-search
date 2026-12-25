@@ -24,10 +24,11 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 
-from src.config import validate_config
+from src.config import resolve_db_path, validate_config
 from src.db import apply_v2_migrations, setup_database
 from src.observability import RunTracker
 from src.pipeline import Pipeline
+from src.run_lock import acquire_run_lock, run_lock_path
 
 # Load .env from the project root so api_key_env references resolve before
 # config validation. Idempotent and safe to call at import time — already
@@ -50,8 +51,8 @@ def load_config(config_path: str | None = None) -> dict:
             return yaml.safe_load(f)  # type: ignore[no-any-return]
 
     logger.warning(
-        "No config.yaml found at %s — using DEFAULT config (HK 'intern' search). "
-        "Run `cp config.yaml.example config.yaml` to configure properly.",
+        "No config.yaml found at %s — using DEFAULT config (HK 'intern' search, "
+        "no LLM provider). Create config.yaml before expecting classification.",
         path,
     )
     # Default config
@@ -61,11 +62,14 @@ def load_config(config_path: str | None = None) -> dict:
         "database": {"path": "data/jobs.db"},
         "desired_gics": [],
         "reject_words": [],
+        # No provider is invented here. The shipped config.yaml is the single
+        # source of ai.model/ai.endpoint; a missing config with no desired_gics
+        # does not classify, and a missing endpoint must fail rather than
+        # silently route LLM calls through the old local proxy.
         "ai": {
-            "model": "free-stack",
+            "model": "",
             "api_key": "",
-            "endpoint": "http://localhost:20128/v1/chat/completions",
-            "classify_batch_size": 5,
+            "endpoint": "",
             "enrich_batch_size": 5,
         },
     }
@@ -79,13 +83,29 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     Preserves the v0.1 flat-flag behavior: `jobsearch --backfill` (no
     subcommand) and `jobsearch run --backfill` both end up here.
+
+    DB path resolution: ``--db-path`` (if given) overrides
+    ``database.path`` from the loaded config (relative config paths resolve
+    against the project root, matching Pipeline). The resolved absolute path
+    is written back into the config and shared by RunTracker, Pipeline and
+    failure alerting so all three always open the same SQLite file.
+
+    A cross-process advisory lock next to the DB is acquired for the whole run
+    so a CLI run and the daemon (or two CLI runs) can never write concurrently.
     """
-    config = load_config(args.config)
+    config = load_config(getattr(args, "config", None))
 
     if getattr(args, "hours_old", None):
         config.setdefault("search", {})["hours_old"] = args.hours_old
     if getattr(args, "limit", None):
         config.setdefault("search", {})["results_per_term"] = args.limit
+
+    db_path = resolve_db_path(config, getattr(args, "db_path", None))
+    db_section = config.get("database")
+    if not isinstance(db_section, dict):
+        db_section = {}
+        config["database"] = db_section
+    db_section["path"] = db_path
 
     try:
         validated = validate_config(config, getattr(args, "no_ai", False))
@@ -93,38 +113,79 @@ def cmd_run(args: argparse.Namespace) -> int:
         logger.error(f"Config error: {e}")
         return 1
 
-    # Wrap the pipeline in RunTracker so each run records to the `runs` table
-    # and any exception shows up in the dashboard. RunTracker.__exit__ writes
-    # the error row automatically; we just log and return non-zero.
-    db_path = _default_db_path()
-    try:
-        with RunTracker(db_path) as tracker:
+    if getattr(args, "dry_run", False):
+        # Dry-run is strictly side-effect free: no DB setup/migration, no
+        # RunTracker rows, no failure alert and no run lock file. Pipeline
+        # uses a temporary in-memory-style SQLite file for its own schema.
+        try:
             pipeline = Pipeline(
                 config,
                 validated,
                 no_ai=getattr(args, "no_ai", False),
-                dry_run=getattr(args, "dry_run", False),
+                dry_run=True,
                 backfill=getattr(args, "backfill", False),
-                tracker=tracker,
+                tracker=None,
+                max_llm_calls=getattr(args, "max_llm_calls", 0),
             )
-            # Pass run_id so the pipeline opens a RunLogger (per-stage run_log
-            # events) and links every stored job to this run. Without it, CLI and
-            # UI-triggered runs record no events and leave jobs.run_id NULL.
-            pipeline.run(run_id=tracker.id)
-    except Exception as e:
-        logger.error(f"Pipeline failed: {e}")
-        rc = 1
-    else:
-        rc = 0
+            pipeline.run(run_id=None)
+            return 0
+        except Exception as e:  # noqa: BLE001 — report dry-run failure cleanly
+            logger.error(f"Dry-run failed: {e}")
+            return 1
 
-    # Failure alerting: one Telegram ping per 3-run streak. Must run on the
-    # failure path too, which is why it sits after the try/except.
+    lock_path = run_lock_path(db_path)
+    lock = acquire_run_lock(lock_path)
+    if lock is None:
+        logger.error(
+            "Another pipeline run is already in progress for %s (lock: %s). "
+            "Refusing to start a second writer; wait for it to finish.",
+            db_path,
+            lock_path,
+        )
+        return 1
+
     try:
-        from src.observability import maybe_send_failure_alert
-        maybe_send_failure_alert(db_path)
-    except Exception:  # noqa: BLE001 — alerting must never change the exit code
-        logger.exception("consecutive-failure check failed")
-    return rc
+        try:
+            setup_database(db_path).close()
+        except Exception as e:  # noqa: BLE001 — report DB setup failure cleanly
+            logger.error(f"Database setup failed for {db_path}: {e}")
+            return 1
+
+        # Wrap the pipeline in RunTracker so each run records to the `runs`
+        # table and any exception shows up in the dashboard. RunTracker.__exit__
+        # writes the error row automatically; we just log and return non-zero.
+        try:
+            with RunTracker(db_path) as tracker:
+                pipeline = Pipeline(
+                    config,
+                    validated,
+                    no_ai=getattr(args, "no_ai", False),
+                    dry_run=getattr(args, "dry_run", False),
+                    backfill=getattr(args, "backfill", False),
+                    tracker=tracker,
+                    max_llm_calls=getattr(args, "max_llm_calls", 0),
+                )
+                # Pass run_id so the pipeline opens a RunLogger (per-stage
+                # run_log events) and links every stored job to this run.
+                # Without it, CLI and UI-triggered runs record no events and
+                # leave jobs.run_id NULL.
+                pipeline.run(run_id=tracker.id)
+        except Exception as e:  # noqa: BLE001 — a failed run must still be recorded and reported, not crash the CLI
+            logger.error(f"Pipeline failed: {e}")
+            rc = 1
+        else:
+            rc = 0
+
+        # Failure alerting: one Telegram ping per 3-run streak. Must run on the
+        # failure path too, which is why it sits after the try/except.
+        try:
+            from src.observability import maybe_send_failure_alert
+            maybe_send_failure_alert(db_path)
+        except Exception:
+            logger.exception("consecutive-failure check failed")
+        return rc
+    finally:
+        lock.release()
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -134,7 +195,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     `--format json` for machine-readable output (scripting) and
     `--format table` for human-readable terminal output.
     """
-    db_path = getattr(args, "db_path", None) or _default_db_path()
+    db_path = _resolve_db_path_for_args(args)
     if not Path(db_path).exists():
         print(f"Database not found at {db_path}. Run `jobsearch run` first.")
         return 0
@@ -238,7 +299,7 @@ def _read_schema_version(db_path: str) -> int | None:
         ).fetchone()
         conn.close()
         return row[0] if row else None
-    except Exception:
+    except Exception:  # noqa: BLE001 — the schema version is best-effort metadata; a read failure must not break status
         return None
 
 
@@ -246,9 +307,25 @@ def _default_db_path() -> str:
     """Resolve the default DB path from config.yaml without raising."""
     try:
         config = load_config()
-        return str(Path(__file__).parent.parent / config.get("database", {}).get("path", "data/jobs.db"))
-    except Exception:
-        return str(Path(__file__).parent.parent / "data" / "jobs.db")
+        return resolve_db_path(config)
+    except Exception:  # noqa: BLE001 — fall back to the default DB path when the config cannot be read
+        return resolve_db_path(None)
+
+
+def _resolve_db_path_for_args(args: argparse.Namespace) -> str:
+    """Resolve the DB path for read/maintenance commands.
+
+    Precedence: explicit ``--db-path``, then ``database.path`` from the
+    ``--config`` file, then the default config.yaml. Relative config paths are
+    resolved against the project root via ``resolve_db_path``.
+    """
+    db_override = getattr(args, "db_path", None)
+    if db_override:
+        return resolve_db_path(None, db_override)
+    config_path = getattr(args, "config", None)
+    if config_path:
+        return resolve_db_path(load_config(config_path))
+    return _default_db_path()
 
 
 # Lazy import of sqlite3 so the rest of cli.py doesn't pay for it on the
@@ -278,6 +355,37 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_vacuum(args: argparse.Namespace) -> int:
+    """Checkpoint the WAL and VACUUM the database.
+
+    Run the service stopped: VACUUM needs an exclusive lock and cannot run
+    inside a transaction. This is the only supported way to reclaim space
+    after a prune; `cp data/jobs.db` is not a backup for a WAL database.
+    """
+    db_path = _resolve_db_path_for_args(args)
+    path = Path(db_path)
+    if not path.exists():
+        print(f"Database not found at {db_path}.")
+        return 1
+    before = path.stat().st_size
+    conn = _sqlite3.connect(db_path)
+    conn.isolation_level = None  # autocommit: VACUUM cannot run in a transaction
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("VACUUM")
+    except _sqlite3.Error as e:
+        print(f"vacuum failed: {e}")
+        return 1
+    finally:
+        conn.close()
+    after = path.stat().st_size
+    print(
+        f"vacuum: {before / 1e6:.1f} MB -> {after / 1e6:.1f} MB "
+        f"({db_path})"
+    )
+    return 0
+
+
 def cmd_logs(args: argparse.Namespace) -> int:
     """Print the event log for a pipeline run.
 
@@ -292,7 +400,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
     """
     import json as _json
 
-    db_path = getattr(args, "db_path", None) or _default_db_path()
+    db_path = _resolve_db_path_for_args(args)
     if not Path(db_path).exists():
         print(f"Database not found at {db_path}.")
         return 1
@@ -330,7 +438,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
         (rid, started, finished, scraped, new, llm, notified, rejected,
          uncertain, scrape_ms, classify_ms, enrich_ms, notify_ms, error) = run_row
 
-        def _ms(v):  # noqa: ANN001
+        def _ms(v):
             if v is None:
                 return "—"
             return f"{v}ms" if v < 1000 else f"{v/1000:.1f}s"
@@ -345,7 +453,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
               f"notify={_ms(notify_ms)}")
         if error:
             print(f"  ERROR:      {error}")
-        print(f"  events:     (listed below)")
+        print("  events:     (listed below)")
         print()
 
         # Event log
@@ -399,7 +507,17 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     """
     import asyncio
 
-    config = load_config(args.config)
+    config_path = getattr(args, "config", None)
+    try:
+        config = load_config(config_path)
+    except (yaml.YAMLError, OSError, ValueError) as e:
+        logger.error(
+            "Failed to load config %s at daemon startup: %s — starting with "
+            "defaults; the daemon will re-read and record config failures per run.",
+            config_path,
+            e,
+        )
+        config = {}
 
     # Apply the testing-only interval override if present.
     interval_seconds = getattr(args, "interval_seconds", None)
@@ -415,7 +533,15 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
     from src.daemon import serve_daemon
 
-    asyncio.run(serve_daemon(host=host, port=port, config=config))
+    asyncio.run(
+        serve_daemon(
+            host=host,
+            port=port,
+            config=config,
+            config_path=config_path,
+            db_path=getattr(args, "db_path", None),
+        )
+    )
     return 0
 
 
@@ -436,7 +562,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- run (also reachable via flat flags for back-compat) ---
     run_p = subparsers.add_parser("run", help="Run the full pipeline")
-    run_p.add_argument("--config", "-c", help="Config file path")
+    run_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    run_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: database.path from config.yaml)",
+    )
     run_p.add_argument("--hours-old", "-t", type=int, help="Max age in hours")
     run_p.add_argument("--limit", "-n", type=int, help="Results per term")
     run_p.add_argument("--no-ai", action="store_true", help="Skip AI (scrape + store only)")
@@ -454,7 +585,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-llm-calls",
         type=int,
         default=0,
-        help="Cap on total LLM calls in this run (0 = no cap)",
+        help=(
+            "LLM call budget: a job gets all of its multi-pass calls or none; "
+            "a job skipped for budget is left 'unknown' for retry (0 = no cap)"
+        ),
     )
 
     # --- replay (stub for W6, full impl later) ---
@@ -469,6 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- status ---
     status_p = subparsers.add_parser("status", help="Show last run + totals")
+    status_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
     status_p.add_argument(
         "--format",
         choices=["json", "table"],
@@ -477,13 +612,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status_p.add_argument(
         "--db-path",
+        default=argparse.SUPPRESS,
         help="Override DB path (default: from config.yaml or data/jobs.db)",
     )
 
     # --- migrate (with nested subcommands schema | config) ---
     migrate_p = subparsers.add_parser("migrate", help="Run migrations")
+    migrate_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    migrate_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: database.path from config.yaml)",
+    )
     migrate_sub = migrate_p.add_subparsers(dest="migrate_command", metavar="WHAT")
-    migrate_sub.add_parser("schema", help="Apply DB schema migrations (idempotent)")
+    migrate_schema_p = migrate_sub.add_parser(
+        "schema", help="Apply DB schema migrations (idempotent)"
+    )
+    migrate_schema_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    migrate_schema_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: database.path from config.yaml)",
+    )
+
+    # --- vacuum (manual maintenance; stop the daemon first) ---
+    vacuum_p = subparsers.add_parser(
+        "vacuum",
+        help="Checkpoint the WAL and VACUUM the DB (stop the daemon first)",
+    )
+    vacuum_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    vacuum_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: from config.yaml or data/jobs.db)",
+    )
 
     # --- logs (read-only view of run_log events) ---
     logs_p = subparsers.add_parser(
@@ -501,12 +663,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-data", action="store_true",
         help="Hide the JSON `data` blob in each event row.",
     )
+    logs_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    logs_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: from config.yaml or data/jobs.db)",
+    )
 
     # --- daemon (long-lived scheduler + web UI) ---
     daemon_p = subparsers.add_parser(
         "daemon", help="Start the long-lived daemon (scheduler + web UI)"
     )
-    daemon_p.add_argument("--config", "-c", help="Config file path")
+    daemon_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    daemon_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: database.path from config.yaml)",
+    )
     daemon_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     daemon_p.add_argument("--port", type=int, default=8185, help="Bind port (default: 8185)")
     daemon_p.add_argument(
@@ -520,7 +693,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p = subparsers.add_parser(
         "serve", help="DEPRECATED — use `daemon` instead"
     )
-    serve_p.add_argument("--config", "-c", help="Config file path")
+    serve_p.add_argument("--config", "-c", default=argparse.SUPPRESS, help="Config file path")
+    serve_p.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Override DB path (default: database.path from config.yaml)",
+    )
     serve_p.add_argument("--host", default="127.0.0.1", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8185, help="Bind port")
 
@@ -532,8 +710,10 @@ def _dispatch_migrate(args: argparse.Namespace) -> int:
     """Inner dispatcher for `migrate schema`."""
     sub = getattr(args, "migrate_command", None)
     if sub == "schema":
-        db_path = _default_db_path()
-        conn = _sqlite3.connect(db_path)
+        db_path = _resolve_db_path_for_args(args)
+        # setup_database creates a fresh DB with the base schema, WAL mode and
+        # FK enforcement before the idempotent v2+ migrations run.
+        conn = setup_database(db_path)
         try:
             return cmd_migrate_schema(conn, args)
         finally:
@@ -546,6 +726,7 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "run": cmd_run,
     "replay": cmd_replay,
     "status": cmd_status,
+    "vacuum": cmd_vacuum,
     "logs": cmd_logs,
     "migrate": _dispatch_migrate,
     "serve": cmd_serve,
@@ -579,7 +760,7 @@ def dispatch(
 
 def _is_subcommand(token: str) -> bool:
     """Return True if `token` is a known subcommand name (for back-compat routing)."""
-    return token in {"run", "replay", "status", "logs", "migrate", "serve", "daemon"}
+    return token in {"run", "replay", "status", "vacuum", "logs", "migrate", "serve", "daemon"}
 
 
 def _parse_with_back_compat(argv: list[str]) -> argparse.Namespace:
@@ -597,7 +778,7 @@ def _parse_with_back_compat(argv: list[str]) -> argparse.Namespace:
     args_only = argv[1:]  # strip program name
 
     if not args_only:
-        return parser.parse_args(argv)
+        return parser.parse_args(args_only)
 
     # If the first non-flag token is a known subcommand, parse normally.
     for token in args_only:
@@ -617,6 +798,9 @@ def main(argv: list[str] | None = None) -> int:
     """Top-level CLI entry point. Returns a process exit code."""
     if argv is None:
         argv = sys.argv
+    if len(argv) <= 1:
+        build_parser().print_help()
+        return 2
     args = _parse_with_back_compat(argv)
     return dispatch(args)
 

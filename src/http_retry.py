@@ -55,6 +55,8 @@ def _request_with_retry(
     TimeoutError
         On final timeout after all retries are exhausted.
     """
+    if attempts < 1:
+        raise ValueError(f"attempts must be >= 1, got {attempts}")
     last_exc: Exception | None = None
 
     for attempt in range(1, attempts + 1):
@@ -65,6 +67,12 @@ def _request_with_retry(
             last_exc = e
             # Do NOT retry 4xx (client errors) except 429 (rate-limit).
             if 400 <= e.code < 500 and e.code != 429:
+                if logger:
+                    logger.error(
+                        "HTTP request failed with %d (not retried): %s",
+                        e.code,
+                        e,
+                    )
                 raise
         except (urllib.error.URLError, TimeoutError) as e:
             last_exc = e

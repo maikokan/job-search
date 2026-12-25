@@ -1,13 +1,12 @@
 ai:
-  model: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017
+  model: deepseek-v4.1-flash
   api_key_env: OPENAI_API_KEY
-  endpoint: http://localhost:20128/v1/chat/completions
-  classify_batch_size: 5
+  endpoint: https://opencode.ai/inference/go/openai/v1/chat/completions
   enrich_batch_size: 5
 classification:
-  description_max_chars: 1500
-  confidence_threshold: 0.4
-  reclassify_unknowns: true
+  requeue_max_age_days: 7
+  n_passes: 1
+  batch_size: 50
 search:
   terms:
   - graduate
@@ -19,25 +18,32 @@ search:
   - '2028'
   locations:
   - Hong Kong
+  - Tokyo, Japan
   hours_old: 24
   results_per_term: 100
-  is_remote: true
 scrapers:
   sites:
   - linkedin
-  linkedin_fetch_description: true
+  # Lazy descriptions: the search returns cards only; survivor pages are
+  # fetched before classification (up to 200 per run by default; override with
+  # scrapers.description_backfill_max), instead of fetching every scraped row.
+  linkedin_fetch_description: false
   max_workers: 8
 database:
   path: data/jobs.db
   prune:
-    interval_hours: 168.0
+    interval_hours: 24.0
     approved_days: -1
-    rejected_days: -1
-    unknown_days: -1
-    warn_size_mb: 0
+    rejected_days: 90
+    unknown_days: 180
   application:
     ghosted_after_days: 30
-  retention_days: 0
+# Free-text exclusions checked by the LLM against each new posting's title
+# and description. Edit them on the Settings -> Filters tab.
+filters:
+- Reject if the posting requires fluent or native Cantonese, or Cantonese as a working language. Mentioning it as a plus or preferred does not count.
+- Reject if the posting requires more than 5 years of experience.
+- 'Reject roles whose main job is selling or acquiring clients: sales, institutional/retail/wealth sales, insurance or real-estate agent, relationship management with sales targets, business development, account executive, financial planner/advisor, broker, commission-based client acquisition. Do not reject research, trading, risk, compliance, operations, or analysis roles that merely support a sales desk.'
 reject_words:
 - VP
 - Vice President
@@ -87,16 +93,6 @@ desired_gics:
 - '60105010'
 - '60106010'
 - '60106020'
-rejected_gics:
-- '40301020'
-- '40301010'
-- '40301030'
-- '40301040'
-- '40301050'
-notifications:
-  enabled: true
-  channel: telegram
-  notify_only_new: true
 scheduler:
   interval_hours: 2.0
   enabled: true

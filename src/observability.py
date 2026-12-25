@@ -19,10 +19,12 @@ The CLI/daemon uses this to decide when to send a Telegram alert
 from __future__ import annotations
 
 import datetime
+import gc as _gc
+import json as _json
 import logging
 import queue
+import resource as _resource
 import sqlite3
-import threading
 import time
 import traceback
 from collections.abc import Iterator
@@ -48,6 +50,73 @@ _VALID_STAGES = frozenset(_STAGE_TO_COLUMN.keys())
 def _now_iso() -> str:
     """ISO timestamp at second resolution (matches existing convention)."""
     return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+# A run still marked unfinished after this long is presumed dead. The daemon
+# adopts such rows on startup (max_age_minutes=None) and before every run.
+ORPHAN_RUN_TIMEOUT_MINUTES = 45
+
+
+def reconcile_orphan_runs(
+    db_path: str,
+    *,
+    max_age_minutes: int | None = ORPHAN_RUN_TIMEOUT_MINUTES,
+) -> int:
+    """Mark runs whose process died as failed/interrupted.
+
+    RunTracker inserts the run row on ``__enter__`` and updates it on
+    ``__exit__``. A SIGKILL, a daemon restart mid-run or a machine reboot
+    skips ``__exit__``, leaving ``finished_at`` NULL forever: the dashboard
+    then shows a run that never finishes and the failure streak never sees it.
+    Adopt those rows so the UI and alerting see the truth.
+
+    ``max_age_minutes=None`` adopts every unfinished row; use that on daemon
+    startup, when no run of ours can be in flight. A positive value protects a
+    genuinely running manual process from being marked dead.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, started_at FROM runs WHERE finished_at IS NULL"
+        ).fetchall()
+        if not rows:
+            return 0
+        cutoff = (
+            datetime.datetime.now()
+            - datetime.timedelta(minutes=max_age_minutes or 0)
+        )
+        adopted = 0
+        now = _now_iso()
+        for run_id, started_at in rows:
+            try:
+                when = datetime.datetime.fromisoformat(
+                    str(started_at).replace(" ", "T")
+                )
+            except (TypeError, ValueError):
+                when = None
+            if (
+                max_age_minutes is not None
+                and when is not None
+                and when > cutoff
+            ):
+                continue
+            conn.execute(
+                "UPDATE runs SET finished_at = ?, error = ? "
+                "WHERE id = ? AND finished_at IS NULL",
+                (
+                    now,
+                    "Interrupted: run did not finish "
+                    "(process restarted or killed)",
+                    run_id,
+                ),
+            )
+            adopted += 1
+        conn.commit()
+        if adopted:
+            logger.warning("Adopted %d interrupted run(s) as failed", adopted)
+        return adopted
+    finally:
+        conn.close()
 
 
 class RunTracker:
@@ -210,7 +279,7 @@ class RunTracker:
                 ),
             )
             conn.commit()
-        except Exception as persist_err:
+        except Exception as persist_err:  # noqa: BLE001 — persisting the run row must never mask the original error
             logger.warning(f"RunTracker: failed to update run row: {persist_err}")
         finally:
             conn.close()
@@ -280,13 +349,15 @@ def maybe_send_failure_alert(db_path: str) -> bool:
     Returns True when an alert was sent by this call.
     """
     from src import db as _db
-    from src.telegram import send_alert, _escape_html as _html_escape
+    from src.telegram import _escape_html as _html_escape
+    from src.telegram import send_alert
 
     streak = check_consecutive_failures(db_path)
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         _db.init_state_table(conn)
+        conn.commit()
         already = _db.state_get(conn, _ALERT_STATE_KEY) == "1"
 
         if streak < CONSECUTIVE_FAILURE_THRESHOLD:
@@ -317,13 +388,17 @@ def maybe_send_failure_alert(db_path: str) -> bool:
 
     sent = send_alert("\n".join(lines))
     if sent:
-        conn = sqlite3.connect(db_path)
         try:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            _db.state_set(conn, _ALERT_STATE_KEY, "1")
-            conn.commit()
-        finally:
-            conn.close()
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("PRAGMA busy_timeout = 5000")
+                _db.init_state_table(conn)
+                _db.state_set(conn, _ALERT_STATE_KEY, "1")
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as e:  # alert was sent; do not crash the run
+            logger.warning("Failure alert state could not be recorded: %s", e)
     return sent
 
 
@@ -356,9 +431,6 @@ def maybe_send_failure_alert(db_path: str) -> bool:
 #   filter             — a rejection/acceptance event
 #   metric             — a numeric measurement (name + value + unit)
 
-import json as _json
-import resource as _resource
-import gc as _gc
 
 class RunLogger:
     """Structured event logger for a single pipeline run.
@@ -480,9 +552,9 @@ class ThreadSafeRunLogger:
     queue is empty.
     """
 
-    __slots__ = ("_real", "_queue", "_closed")
+    __slots__ = ("_closed", "_queue", "_real")
 
-    def __init__(self, real: "RunLogger") -> None:
+    def __init__(self, real: RunLogger) -> None:
         self._real = real
         self._queue: queue.Queue = queue.Queue()
         self._closed = False
@@ -507,7 +579,7 @@ class ThreadSafeRunLogger:
     ) -> None:
         if self._closed:
             return
-        self._queue.put(("metric", (name, value, stage, unit)))
+        self._queue.put(("metric", (name, value, stage, unit), {}))
 
     def flush(self) -> int:
         """Drain all queued writes through the real RunLogger. Returns count drained."""
@@ -524,10 +596,13 @@ class ThreadSafeRunLogger:
             count += 1
 
     def close(self) -> int:
-        """Mark closed and drain any remaining events. Returns count drained."""
-        n = self.flush()
+        """Mark closed and drain any remaining events. Returns count drained.
+
+        Flip the closed flag *before* draining so a late worker cannot enqueue
+        an event after the final flush and lose it silently.
+        """
         self._closed = True
-        return n
+        return self.flush()
 
 
 # ---------------------------------------------------------------------------

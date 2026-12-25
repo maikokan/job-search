@@ -1,10 +1,20 @@
 [project]
 name = "job-search"
-version = "1.0.0"
+version = "1.4.0"
 description = "Job scraping with GICS classification, AI enrichment, and Telegram notifications"
 requires-python = ">=3.10"
 dependencies = [
-    "python-jobspy",
+    # 1.4.1 dropped **kwargs from scrape_jobs() (an unknown kwarg is a
+    # TypeError) and replaced linkedin_fetch_description with
+    # fetch_description; 2.0 removes the old name entirely. <2 keeps us off
+    # that removal until it is handled.
+    "python-jobspy>=1.5.0,<2",
+    # pandas 3 is a major release with dtype/API changes this project has not
+    # validated against; the 2.x line is pinned deliberately.
+    "pandas>=2.1.2,<3",
+    # numpy 1.26.3 ships no cp314 wheel and builds from source for ~5.5 min on
+    # this interpreter. numpy 2.x has cp314 wheels and pandas 2.3.3 supports it.
+    "numpy>=2.1",
     "pyyaml",
     "pydantic>=2.0",
     "fastapi>=0.110",
@@ -50,8 +60,9 @@ ignore = ["B008", "RUF012", "RUF001", "RUF002", "RUF003"]
 [tool.ruff.lint.per-file-ignores]
 # serve.py embeds long HTML templates as module-level strings.
 "src/serve.py" = ["E501"]
-# Tests may import optional heavy deps and use private helpers.
-"tests/*" = ["E402", "F401"]
+# Tests may import optional heavy deps, use private helpers, and legitimately
+# catch broad exceptions around the code under test.
+"tests/*" = ["E402", "F401", "BLE001"]
 
 [tool.mypy]
 python_version = "3.10"

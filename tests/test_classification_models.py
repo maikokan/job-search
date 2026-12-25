@@ -180,15 +180,70 @@ def test_aggregate_gics_majority():
     assert d.aggregated_gics_code == 40203020
 
 
-def test_aggregate_gics_tiebreak_highest_confidence():
-    """When GICS codes are split 1:1:1, the highest-confidence one wins."""
+def test_aggregate_gics_tiebreak_uses_gics_confidence():
+    """A GICS 1:1:1 tie is broken by gics_confidence, not role confidence."""
     vs = [
-        Verdict(pass_number=1, fit="yes", fit_confidence=0.6,
-                gics_code=40203020, prompt_version="v1", model="m"),
-        Verdict(pass_number=2, fit="yes", fit_confidence=0.95,
-                gics_code=60101010, prompt_version="v1", model="m"),
-        Verdict(pass_number=3, fit="yes", fit_confidence=0.5,
-                gics_code=10102010, prompt_version="v1", model="m"),
+        Verdict(pass_number=1, fit="yes", fit_confidence=0.95,
+                gics_code=40203020, gics_confidence=0.6,
+                prompt_version="v1", model="m"),
+        Verdict(pass_number=2, fit="yes", fit_confidence=0.5,
+                gics_code=60101010, gics_confidence=0.95,
+                prompt_version="v1", model="m"),
+        Verdict(pass_number=3, fit="yes", fit_confidence=0.4,
+                gics_code=10102010, gics_confidence=0.5,
+                prompt_version="v1", model="m"),
     ]
     d = aggregate_verdicts(vs)
     assert d.aggregated_gics_code == 60101010
+
+
+def test_aggregate_one_yes_plus_missing_votes_is_not_unanimous():
+    """One usable 'yes' with empty/parse-failed votes must not notify."""
+    vs = [
+        Verdict(pass_number=1, fit="yes", fit_confidence=0.95,
+                gics_code=40203020, prompt_version="v1", model="m"),
+        Verdict(pass_number=2, prompt_version="v1", model="m"),
+        Verdict(pass_number=3, prompt_version="v1", model="m"),
+    ]
+    d = aggregate_verdicts(vs)
+    assert d.outcome != "notify"
+    assert d.outcome == "uncertain"
+
+
+def test_aggregate_two_yes_plus_missing_vote_is_not_unanimous():
+    vs = [
+        Verdict(pass_number=1, fit="yes", fit_confidence=0.95,
+                prompt_version="v1", model="m"),
+        Verdict(pass_number=2, fit="yes", fit_confidence=0.95,
+                prompt_version="v1", model="m"),
+        Verdict(pass_number=3, prompt_version="v1", model="m"),
+    ]
+    d = aggregate_verdicts(vs)
+    assert d.outcome == "uncertain"
+
+
+def test_aggregate_unanimous_yes_with_self_contradiction_is_not_notify():
+    """fit=yes + role_relevant=false is contradictory; without escalation it
+    must not notify."""
+    vs = [
+        Verdict(pass_number=1, fit="yes", role_relevant=False,
+                fit_confidence=0.9, prompt_version="v1", model="m"),
+        Verdict(pass_number=2, fit="yes", role_relevant=True,
+                fit_confidence=0.9, prompt_version="v1", model="m"),
+        Verdict(pass_number=3, fit="yes", role_relevant=True,
+                fit_confidence=0.9, prompt_version="v1", model="m"),
+    ]
+    d = aggregate_verdicts(vs)
+    assert d.outcome == "uncertain"
+
+
+def test_aggregate_role_fallback_requires_every_vote():
+    """A single role_relevant=True vote plus empty votes must not notify."""
+    vs = [
+        Verdict(pass_number=1, role_relevant=True, fit_confidence=0.95,
+                prompt_version="v1", model="m"),
+        Verdict(pass_number=2, prompt_version="v1", model="m"),
+        Verdict(pass_number=3, prompt_version="v1", model="m"),
+    ]
+    d = aggregate_verdicts(vs)
+    assert d.outcome == "uncertain"

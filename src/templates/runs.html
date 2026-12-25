@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}Run history — Job Search{% endblock %}
+
+{% block content %}
+    <header class="page-head">
+      <div>
+        <h1>Runs</h1>
+        <p class="page-sub">Every pipeline run, newest first{% if runs %} · {{ runs|length }} shown{% endif %} · interrupted means it started but never wrote a finish time</p>
+      </div>
+    </header>
+
+    {% include "_runs_table.html" %}
+{% endblock %}

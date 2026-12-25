@@ -1,0 +1,111 @@
+Code,Level,Name,Parent
+10,sector,Energy,
+15,sector,Materials,
+20,sector,Industrials,
+25,sector,Consumer Discretionary,
+30,sector,Consumer Staples,
+35,sector,Health Care,
+40,sector,Financials,
+45,sector,Information Technology,
+50,sector,Communication Services,
+55,sector,Utilities,
+60,sector,Real Estate,
+1010,industry_group,Energy,10
+1510,industry_group,Materials,20
+2010,industry_group,Capital Goods,20
+2020,industry_group,Commercial & Professional Services,20
+2030,industry_group,Transportation,20
+2510,industry_group,Automobiles & Components,25
+2520,industry_group,Consumer Durables & Apparel,25
+2530,industry_group,Consumer Services,25
+2550,industry_group,Consumer Discretionary Distribution & Retail,25
+3010,industry_group,Consumer Staples Distribution & Retail,30
+3020,industry_group,"Food, Beverage & Tobacco",30
+3030,industry_group,Household & Personal Products,30
+3510,industry_group,Health Care Equipment & Services,35
+3520,industry_group,"Pharmaceuticals, Biotechnology & Life Sciences",35
+4010,industry_group,Banks,40
+4020,industry_group,Financial Services,40
+4030,industry_group,Insurance,40
+4510,industry_group,Software & Services,45
+4520,industry_group,Technology Hardware & Equipment,45
+4530,industry_group,Semiconductors & Semiconductor Equipment,45
+5010,industry_group,Telecommunication Services,50
+5020,industry_group,Media & Entertainment,50
+5510,industry_group,Utilities,55
+6010,industry_group,Equity Real Estate Investment Trusts (REITs),60
+6020,industry_group,Real Estate Management & Development,60
+101010,industry,Energy Equipment & Services,1010
+101020,industry,"Oil, Gas & Consumable Fuels",1010
+151010,industry,Chemicals,1510
+151020,industry,Construction Materials,1510
+151030,industry,Containers & Packaging,1510
+151040,industry,Metals & Mining,1510
+151050,industry,Paper & Forest Products,1510
+201010,industry,Aerospace & Defense,2010
+201020,industry,Building Products,2010
+201030,industry,Construction & Engineering,1510
+201040,industry,Electrical Equipment,1510
+201050,industry,Industrial Conglomerates,1510
+201060,industry,Machinery,1510
+201070,industry,Trading Companies & Distributors,1510
+202010,industry,Commercial Services & Supplies,2020
+202020,industry,Professional Services,2020
+203010,industry,Air Freight & Logistics,2030
+203020,industry,Passenger Airlines,2030
+203030,industry,Marine Transportation,2030
+203040,industry,Ground Transportation,2030
+203050,industry,Transportation Infrastructure,2030
+251010,industry,Automobile Components,2510
+251020,industry,Automobiles,2510
+252010,industry,Household Durables,2520
+252020,industry,Leisure Products,2520
+252030,industry,"Textiles, Apparel & Luxury Goods",2520
+253010,industry,"Hotels, Restaurants & Leisure",2530
+253020,industry,Diversified Consumer Services,2530
+255010,industry,Distributors,2550
+255030,industry,Broadline Retail,2550
+255040,industry,Specialty Retail,2550
+301010,industry,Consumer Staples Distribution & Retail,3010
+302010,industry,Beverages,3020
+302020,industry,Food Products,3020
+302030,industry,Tobacco,3020
+303010,industry,Household Products,3030
+303020,industry,Personal Care Products,3030
+351010,industry,Health Care Equipment & Supplies,3510
+351020,industry,Health Care Providers & Services,3510
+351030,industry,Health Care Technology,3510
+352010,industry,Biotechnology,3520
+352020,industry,Pharmaceuticals,3520
+352030,industry,Life Sciences Tools & Services,3520
+401010,industry,Banks,4010
+402010,industry,Financial Services,4020
+402020,industry,Consumer Finance,4020
+402030,industry,Capital Markets,4020
+402040,industry,Mortgage Real Estate Investment Trusts (REITs),4020
+403010,industry,Insurance,4030
+451020,industry,IT Services,4510
+451030,industry,Software,4510
+452010,industry,Communications Equipment,4520
+452020,industry,"Technology Hardware, Storage & Peripherals",4520
+452030,industry,"Electronic Equipment, Instruments & Components",4520
+453010,industry,Semiconductors & Semiconductor Equipment,4530
+501010,industry,Diversified Telecommunication Services,5010
+501020,industry,Wireless Telecommunication Services,5010
+502010,industry,Media,5020
+502020,industry,Entertainment,5020
+502030,industry,Interactive Media & Services,5020
+551010,industry,Electric Utilities,5510
+551020,industry,Gas Utilities,5510
+551030,industry,Multi-Utilities,5510
+551040,industry,Water Utilities,5510
+551050,industry,Independent Power and Renewable Electricity Producers,5510
+601010,industry,Diversified REITs,6010
+601025,industry,Industrial REITs,6010
+601030,industry,Hotel & Resort REITs,6010
+601040,industry,Office REITs,6010
+601050,industry,Health Care REITs,6010
+601060,industry,Residential REITs,6010
+601070,industry,Retail REITs,6010
+601080,industry,Specialized REITs,6010
+602010,industry,Real Estate Management & Development,6020

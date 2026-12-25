@@ -21,7 +21,7 @@ def test_desired_gics_with_no_ai_skips_validation():
 
 def test_desired_gics_with_empty_ai_raises():
     """desired_gics set, no --no-ai flag, no AI config — should error."""
-    with pytest.raises(ValueError, match="ai.endpoint is empty"):
+    with pytest.raises(ValueError, match=r"ai\.endpoint is empty"):
         validate_config({"desired_gics": ["40101010"], "ai": {"endpoint": ""}}, no_ai=False)
 
 def test_desired_gics_with_ai_endpoint_ok():
@@ -30,6 +30,11 @@ def test_desired_gics_with_ai_endpoint_ok():
     assert cfg.desired_gics == [40101010]
     assert cfg.ai_endpoint == "http://localhost:20128"
 
+@pytest.mark.xfail(
+    strict=False,
+    reason="ValidatedConfig.rejected_gics was removed; rejected_gics is no "
+           "longer parsed and desired_gics is preference context, not a gate",
+)
 def test_rejected_gics_extracted():
     """rejected_gics should be parsed as integers."""
     cfg = validate_config({"rejected_gics": ["40301020", "40301010"]}, no_ai=True)
@@ -77,6 +82,31 @@ def test_api_key_literal_still_supported_for_backcompat():
     assert cfg.ai_api_key == "sk-literal"
 
 
+def test_parse_n_passes_default_and_clamp():
+    from src.config import DEFAULT_N_PASSES, parse_n_passes
+
+    assert parse_n_passes({}) == DEFAULT_N_PASSES
+    assert parse_n_passes({"classification": {"n_passes": 1}}) == 1
+    assert parse_n_passes({"classification": {"n_passes": "2"}}) == 2
+    # Bad values fall back to the default instead of taking the daemon down.
+    assert parse_n_passes({"classification": {"n_passes": 0}}) == DEFAULT_N_PASSES
+    assert parse_n_passes({"classification": {"n_passes": 99}}) == DEFAULT_N_PASSES
+    assert parse_n_passes({"classification": {"n_passes": "x"}}) == DEFAULT_N_PASSES
+
+
+def test_parse_batch_size_default_and_clamp():
+    from src.config import DEFAULT_BATCH_SIZE, parse_batch_size
+
+    assert parse_batch_size({}) == DEFAULT_BATCH_SIZE
+    assert parse_batch_size({"classification": {"batch_size": 5}}) == 5
+    assert parse_batch_size({"classification": {"batch_size": "3"}}) == 3
+    assert parse_batch_size({"classification": {"batch_size": 30}}) == 30
+    assert parse_batch_size({"classification": {"batch_size": 50}}) == 50
+    assert parse_batch_size({"classification": {"batch_size": 0}}) == DEFAULT_BATCH_SIZE
+    assert parse_batch_size({"classification": {"batch_size": 99}}) == DEFAULT_BATCH_SIZE
+    assert parse_batch_size({"classification": {"batch_size": "x"}}) == DEFAULT_BATCH_SIZE
+
+
 def test_api_key_env_takes_precedence_over_literal(monkeypatch):
     """When both api_key_env and api_key are set, env wins."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
@@ -91,3 +121,65 @@ def test_api_key_env_takes_precedence_over_literal(monkeypatch):
         no_ai=False,
     )
     assert cfg.ai_api_key == "sk-from-env"
+
+
+# --- DB path resolution (CLI + daemon share config.py) ---------------------
+
+
+def test_resolve_db_path_relative_config_resolves_against_project_root():
+    from pathlib import Path
+
+    from src.config import resolve_db_path
+
+    root = Path(__file__).resolve().parent.parent.resolve()
+    assert resolve_db_path({"database": {"path": "data/jobs.db"}}) == str(
+        root / "data" / "jobs.db"
+    )
+
+
+def test_resolve_db_path_absolute_config_is_preserved(tmp_path):
+    from src.config import resolve_db_path
+
+    target = tmp_path / "custom.db"
+    assert resolve_db_path({"database": {"path": str(target)}}) == str(
+        target.resolve()
+    )
+
+
+def test_resolve_db_path_override_wins_and_is_absolute(tmp_path, monkeypatch):
+    from src.config import resolve_db_path
+
+    monkeypatch.chdir(tmp_path)
+    cfg = {"database": {"path": "/somewhere/from_config.db"}}
+    assert resolve_db_path(cfg, "override.db") == str(
+        (tmp_path / "override.db").resolve()
+    )
+
+
+def test_resolve_db_path_defaults_to_project_root_data_jobs_db():
+    from pathlib import Path
+
+    from src.config import resolve_db_path
+
+    root = Path(__file__).resolve().parent.parent.resolve()
+    assert resolve_db_path({}) == str(root / "data" / "jobs.db")
+    assert resolve_db_path(None) == str(root / "data" / "jobs.db")
+
+
+def test_application_config_default_and_zero_disable():
+    cfg = validate_config({}, no_ai=True)
+    assert cfg.database.prune.application.ghosted_after_days == 30
+    cfg0 = validate_config(
+        {"database": {"application": {"ghosted_after_days": 0}}}, no_ai=True
+    )
+    assert cfg0.database.prune.application.ghosted_after_days == 0
+
+
+def test_invalid_enrich_batch_size_raises_validation_error():
+    import pytest
+
+    with pytest.raises(ValueError, match="enrich_batch_size"):
+        validate_config(
+            {"ai": {"endpoint": "http://x", "enrich_batch_size": "many"}},
+            no_ai=True,
+        )

@@ -41,6 +41,19 @@ _ESCALATION_THRESHOLD = 0.5
 _ROLE_RELEVANT_NOTIFY_THRESHOLD = 0.7
 
 
+class ViolatedFilter(BaseModel):
+    """One user-defined custom filter the posting violates.
+
+    `index` is the 0-based position in the configured `filters:` list;
+    `rule` is the rule text at that index (denormalised for auditability so
+    the rejection still reads correctly after the rule list is edited);
+    `evidence` is a short quote from the posting supporting the match.
+    """
+    index: int = Field(ge=0)
+    rule: str = ""
+    evidence: str = ""
+
+
 class Verdict(BaseModel):
     """One LLM classification pass result for a single job.
 
@@ -66,6 +79,9 @@ class Verdict(BaseModel):
 
     # Location
     location_format_match: bool | None = None
+
+    # Custom user-defined filters matched by this pass (empty when none).
+    violated_filters: list[ViolatedFilter] = Field(default_factory=list)
 
     # Reasoning (free-text from LLM)
     reasoning: str | None = None
@@ -100,6 +116,7 @@ class Decision(BaseModel):
     rejection_reason: str | None = None
     num_passes: int = 0
     escalated: bool = False
+    violated_filters: list[ViolatedFilter] = Field(default_factory=list)
 
     @field_validator("num_passes")
     @classmethod
@@ -132,12 +149,20 @@ def _majority_or_highest_confidence(
         return leaders[0]
 
     # Tie — pick the leader with the highest mean confidence among verdicts
-    # that contributed it.
+    # that contributed it. The confidence must be the one that belongs to the
+    # attribute: a GICS tie is broken by gics_confidence, not by the role
+    # confidence (the two are judged independently and using the wrong one
+    # picked the wrong code in ~28 % of jobs with a GICS disagreement).
+    conf_attr = (
+        "gics_confidence" if attr == "gics_code" else "fit_confidence"
+    )
+
     def mean_conf(leader: object) -> float:
         confs = [
-            v.fit_confidence or 0.0
+            getattr(v, conf_attr) or 0.0
             for v in verdicts
-            if getattr(v, attr) == leader and v.fit_confidence is not None
+            if getattr(v, attr) == leader
+            and getattr(v, conf_attr) is not None
         ]
         return sum(confs) / len(confs) if confs else 0.0
 
@@ -163,6 +188,7 @@ def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
 
     Pure function: same inputs always produce same output. Per the v0.1 spec:
 
+    - Any custom-filter violation → outcome = reject (hard exclusion)
     - Unanimous fit → outcome = notify (if yes) or reject (if no)
     - Maybe-recovery: at least one pass says 'maybe' with fit_confidence >= 0.6
       → outcome = uncertain (the user gets a manual review surface)
@@ -187,15 +213,44 @@ def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
 
     n = len(verdicts)
     fits = [v.fit for v in verdicts if v.fit is not None]
+    has_contradiction = any(
+        v.fit == "yes" and v.role_relevant is False for v in verdicts
+    )
+
+    # Custom filters are hard exclusions: if any pass found a stated
+    # requirement that violates a configured filter, reject regardless of the
+    # fit votes. Merge by rule index so multiple passes don't duplicate.
+    merged_violations: dict[int, ViolatedFilter] = {}
+    for v in verdicts:
+        for violation in v.violated_filters:
+            existing = merged_violations.get(violation.index)
+            if existing is None or (not existing.evidence and violation.evidence):
+                merged_violations[violation.index] = violation
+    if merged_violations:
+        return Decision(
+            outcome="reject",
+            aggregated_fit="no",
+            aggregated_gics_code=_majority_or_highest_confidence(verdicts, "gics_code"),  # type: ignore[arg-type]
+            aggregated_role_relevant=_aggregate_role_relevant(verdicts),
+            confidence=sum(v.fit_confidence or 0.0 for v in verdicts) / n,
+            rejection_reason="rule_violation",
+            num_passes=n,
+            violated_filters=[
+                merged_violations[idx] for idx in sorted(merged_violations)
+            ],
+        )
 
     # Unanimous — fast path. Map the unanimous fit to an outcome:
-    #   yes   → notify  (all 3 passes say it's a fit)
-    #   no    → reject  (all 3 passes say it's not a fit)
-    #   maybe → uncertain (all 3 passes are unsure — surface for review)
-    if fits and len(set(fits)) == 1:
+    #   yes   → notify  (all passes say it's a fit; never when a pass
+    #                    contradicts itself with role_relevant=false)
+    #   no    → reject  (all passes say it's not a fit)
+    #   maybe → uncertain (all passes are unsure — surface for review)
+    # Require EVERY verdict to carry a usable fit: one non-null "yes" plus
+    # empty/parse-failure votes is not unanimity and must stay conservative.
+    if len(fits) == n and len(set(fits)) == 1:
         unanimous = fits[0]
         if unanimous == "yes":
-            outcome: Outcome = "notify"
+            outcome: Outcome = "uncertain" if has_contradiction else "notify"
         elif unanimous == "no":
             outcome = "reject"
         else:  # "maybe"
@@ -218,7 +273,7 @@ def aggregate_verdicts(verdicts: list[Verdict]) -> Decision:
     if not fits:
         role_vals = [v.role_relevant for v in verdicts if v.role_relevant is not None]
         mean_conf = sum(v.fit_confidence or 0.0 for v in verdicts) / n
-        if role_vals and len(set(role_vals)) == 1:
+        if len(role_vals) == n and len(set(role_vals)) == 1:
             if role_vals[0] is False:
                 outcome = "reject"
             elif mean_conf >= _ROLE_RELEVANT_NOTIFY_THRESHOLD:

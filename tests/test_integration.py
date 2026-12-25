@@ -107,7 +107,7 @@ def test_end_to_end_two_jobs(tmp_path):
         (jid_a,),
     ).fetchone()
     assert row_a[0] == 40203020
-    assert row_a[2] == "active"
+    assert row_a[2] == "approved"
 
     row_b = conn.execute(
         "SELECT gics_code, status, rejection_reason FROM jobs WHERE id = ?",
@@ -133,7 +133,8 @@ def test_end_to_end_two_jobs(tmp_path):
         "WHERE job_id = ? AND prompt_version = 'v1'",
         (jid_a,),
     ).fetchone()
-    assert dec_a == ("notify", "yes", 40203020)
+    # setup_database sets row_factory = sqlite3.Row, so compare as a tuple.
+    assert tuple(dec_a) == ("notify", "yes", 40203020)
 
     dec_b = conn.execute(
         "SELECT outcome, rejection_reason FROM decisions "
@@ -145,9 +146,9 @@ def test_end_to_end_two_jobs(tmp_path):
     conn.close()
 
 
-def test_end_to_end_uncertain_keeps_active(tmp_path):
-    """A job where all 3 passes return 'maybe' stays 'active' in the DB
-    (the user reviews manually)."""
+def test_end_to_end_uncertain_keeps_unknown(tmp_path):
+    """A job whose 3 passes return 'maybe' is stored as 'unknown'
+    (re-classified on the next run, not notified)."""
     db_path = tmp_path / "jobs.db"
     conn = setup_database(str(db_path))
 
@@ -179,11 +180,11 @@ def test_end_to_end_uncertain_keeps_active(tmp_path):
     )
 
     assert decisions[0].outcome == "uncertain"
-    # Job status stays 'active' for manual review.
+    # Job status becomes 'unknown' so the next run re-classifies it.
     status = conn.execute(
         "SELECT status FROM jobs WHERE id = ?", (jid,)
     ).fetchone()[0]
-    assert status == "active"
+    assert status == "unknown"
     # Decision row records 'uncertain'.
     dec = conn.execute(
         "SELECT outcome FROM decisions WHERE job_id = ?", (jid,)

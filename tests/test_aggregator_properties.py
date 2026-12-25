@@ -87,6 +87,38 @@ def test_aggregate_outcome_is_deterministic(verdicts: list[Verdict]):
 
 @given(verdict_list_st)
 @settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow])
+def test_aggregate_never_notifies_on_self_contradiction(verdicts: list[Verdict]):
+    """A fit=yes + role_relevant=false verdict blocks notify without escalation."""
+    for v in verdicts:
+        if v.fit == "yes":
+            v.role_relevant = False
+    # Only meaningful when at least one fit=yes vote exists.
+    if not any(v.fit == "yes" for v in verdicts):
+        return
+    d = aggregate_verdicts(verdicts)
+    assert d.outcome != "notify"
+
+
+@given(verdict_list_st, st.integers(min_value=0, max_value=4))
+@settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow])
+def test_partial_missing_fits_never_unanimous_notify(
+    verdicts: list[Verdict], blank_idx: int
+):
+    """Missing/empty fit votes alongside yes votes must not produce notify."""
+    if len(verdicts) < 2:
+        return
+    target = verdicts[blank_idx % len(verdicts)]
+    target.fit = None
+    for v in verdicts:
+        v.violated_filters = []
+    if not any(v.fit is not None for v in verdicts):
+        return
+    d = aggregate_verdicts(verdicts)
+    assert d.outcome != "notify"
+
+
+@given(verdict_list_st)
+@settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow])
 def test_aggregate_fit_is_subset_of_inputs(verdicts: list[Verdict]):
     """aggregated_fit, if set, must be one of the input verdict fits."""
     d = aggregate_verdicts(verdicts)

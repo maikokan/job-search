@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+
+{% block title %}{{ job.title or '(untitled)' }} — {{ job.company or '?' }}{% endblock %}
+
+{% block content %}
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">Inbox</a>
+      <span class="sep" aria-hidden="true">/</span>
+      <span class="current">{{ job.title or '(untitled)' }}</span>
+    </nav>
+
+    <header class="detail-head">
+      <div class="detail-head-main">
+        <h1 class="detail-title">{{ job.title or '(untitled)' }}</h1>
+        <p class="detail-sub">
+          <span class="company">{{ job.company or '?' }}</span>
+          {% if job.gics_name or job.industry %}
+          <span class="sep" aria-hidden="true">·</span>
+          <span>{{ job.gics_name or job.industry }}</span>
+          {% endif %}
+          <span class="sep" aria-hidden="true">·</span>
+          <span>{{ job.location or 'Location not listed' }}</span>
+          {% if job.job_type %}
+          <span class="sep" aria-hidden="true">·</span>
+          <span>{{ job.job_type_label or job.job_type }}</span>
+          {% endif %}
+          {% if job.is_remote %}
+          <span class="sep" aria-hidden="true">·</span>
+          <span>Remote</span>
+          {% endif %}
+        </p>
+        <div class="detail-badges">
+          {% if job.status == 'approved' %}
+            {% if job.notified %}
+            <span class="status status-ok"><i aria-hidden="true"></i>Approved · notified</span>
+            {% else %}
+            <span class="status status-warn"><i aria-hidden="true"></i>Approved · waiting</span>
+            {% endif %}
+          {% elif job.status == 'rejected' %}
+          <span class="status status-bad"><i aria-hidden="true"></i>{{ job.rejection_label or 'Rejected' }}</span>
+          {% elif job.status == 'unknown' %}
+          <span class="status status-warn"><i aria-hidden="true"></i>Needs review</span>
+          {% else %}
+          <span class="status"><i aria-hidden="true"></i>{{ job.status or '—' }}</span>
+          {% endif %}
+
+          {% if job.gics_code %}
+          <span class="tag tag-gics" title="GICS sub-industry">
+            <span class="tag-code">{{ job.gics_code }}</span>
+            <span class="tag-name">{{ job.gics_name or job.industry or 'Unknown industry' }}</span>
+            {% if job.gics_confidence is not none %}
+            <span class="tag-conf">{{ "%.0f"|format(job.gics_confidence * 100) }}%</span>
+            {% endif %}
+          </span>
+          {% endif %}
+
+          {% if job.fit_score is not none %}
+          <span class="tag tag-fit">fit {{ "%.0f"|format(job.fit_score) }}<span>/10</span></span>
+          {% endif %}
+        </div>
+      </div>
+      <div class="detail-actions">
+        {% if job.url %}
+        <a class="btn btn-primary" href="{{ job.url }}" target="_blank" rel="noopener noreferrer">Open posting ↗</a>
+        {% endif %}
+        <span class="detail-age" title="{{ format_dt(job.scraped_at) }}">Scraped {{ rel_time(job.scraped_at) }}</span>
+      </div>
+    </header>
+
+    {% if job.status == 'rejected' and job.rejection_label %}
+    <div class="notice notice-bad rejection-note">
+      <strong>Why it was rejected:</strong> {{ job.rejection_label }}{% if job.rejection_detail_label %} <span class="notice-detail">({{ job.rejection_detail_label }})</span>{% endif %}
+    </div>
+    {% endif %}
+
+    {% if job.summary %}
+    <section class="section">
+      <div class="section-head">
+        <h2>Summary</h2>
+        <span class="meta">Model summary</span>
+      </div>
+      <div class="summary-panel">
+        <p>{{ job.summary }}</p>
+      </div>
+    </section>
+    {% endif %}
+
+    {% if job.description %}
+    <section class="section">
+      <div class="section-head">
+        <h2>Description</h2>
+        <span class="meta">From the posting</span>
+      </div>
+      <div class="description-panel" tabindex="0" aria-label="Job description">
+        <p class="description-text">{{ job.description }}</p>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Classification passes</h2>
+        <span class="meta">{% if verdicts %}{{ verdicts|length }} pass{{ '' if verdicts|length == 1 else 'es' }} · {{ verdicts[0].prompt_version or '—' }}{% else %}No verdicts recorded yet{% endif %}</span>
+      </div>
+      {% if verdicts %}
+      <div class="verdict-cards">
+        {% for v in verdicts %}
+        <article class="verdict-card">
+          <div class="verdict-top">
+            <span class="pass-badge" title="Pass {{ v.pass_number }}" aria-label="Pass {{ v.pass_number }}">{{ v.pass_number }}</span>
+            {% if v.fit == 'yes' %}<span class="status status-ok"><i aria-hidden="true"></i>fit yes</span>
+            {% elif v.fit == 'no' %}<span class="status status-bad"><i aria-hidden="true"></i>fit no</span>
+            {% elif v.fit %}<span class="status status-warn"><i aria-hidden="true"></i>fit {{ v.fit }}</span>
+            {% else %}<span class="status">no fit verdict</span>{% endif %}
+          </div>
+          <dl class="verdict-facts">
+            <div>
+              <dt>GICS</dt>
+              <dd>
+                {% if v.gics_code %}
+                <span class="tag tag-gics">
+                  <span class="tag-code">{{ v.gics_code }}</span>
+                  {% if gics_name(v.gics_code) %}<span class="tag-name">{{ gics_name(v.gics_code) }}</span>{% endif %}
+                  {% if v.gics_confidence %}<span class="tag-conf">{{ "%.0f"|format(v.gics_confidence * 100) }}%</span>{% endif %}
+                </span>
+                {% else %}—{% endif %}
+              </dd>
+            </div>
+            <div>
+              <dt>Fit confidence</dt>
+              <dd>{% if v.fit_confidence is not none %}{{ "%.2f"|format(v.fit_confidence) }}{% else %}—{% endif %}</dd>
+            </div>
+            <div>
+              <dt>Role type</dt>
+              <dd>{{ v.role_type or '—' }}</dd>
+            </div>
+            <div>
+              <dt>Seniority</dt>
+              <dd>{{ v.seniority or '—' }}</dd>
+            </div>
+          </dl>
+          {% if v.reasoning %}
+          <p class="verdict-reasoning">{{ v.reasoning }}</p>
+          {% endif %}
+          <footer class="verdict-foot">{{ v.model or '—' }} · {{ v.prompt_version or '—' }} · {{ format_dt(v.created_at) }}</footer>
+        </article>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty-state">
+        <span class="icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16M4 12h16M4 17.5h9"/></svg>
+        </span>
+        <div>No verdicts recorded yet.</div>
+        <div class="hint">This posting has not been through the classification passes.</div>
+      </div>
+      {% endif %}
+    </section>
+{% endblock %}

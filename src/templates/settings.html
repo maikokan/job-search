@@ -1,0 +1,593 @@
+{% extends "base.html" %}
+
+{% block title %}Settings — Job Search{% endblock %}
+
+{% block content %}
+    <header class="page-head">
+      <div>
+        <h1>Settings</h1>
+        <p class="page-sub">Written to <code>config.yaml</code> and <code>profile.yaml</code> at the project root. The daemon re-reads both before its next run.</p>
+      </div>
+    </header>
+
+    {% if saved_ok %}
+    <div class="notice notice-ok">{{ saved_ok }}</div>
+    {% endif %}
+    {% if saved_err %}
+    <div class="notice notice-bad">{{ saved_err }}</div>
+    {% endif %}
+
+    <nav class="view-tabs settings-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" class="view-tab" role="tab" id="tab-search" aria-controls="panel-search" aria-selected="{% if active_tab == 'search' %}true{% else %}false{% endif %}" data-settings-tab="search">Search</button>
+      <button type="button" class="view-tab" role="tab" id="tab-filters" aria-controls="panel-filters" aria-selected="{% if active_tab == 'filters' %}true{% else %}false{% endif %}" data-settings-tab="filters">Filters</button>
+      <button type="button" class="view-tab" role="tab" id="tab-llm" aria-controls="panel-llm" aria-selected="{% if active_tab == 'llm' %}true{% else %}false{% endif %}" data-settings-tab="llm">LLM</button>
+      <button type="button" class="view-tab" role="tab" id="tab-industries" aria-controls="panel-industries" aria-selected="{% if active_tab == 'industries' %}true{% else %}false{% endif %}" data-settings-tab="industries">Industries</button>
+      <button type="button" class="view-tab" role="tab" id="tab-advanced" aria-controls="panel-advanced" aria-selected="{% if active_tab == 'advanced' %}true{% else %}false{% endif %}" data-settings-tab="advanced">Advanced</button>
+    </nav>
+
+    <form method="post" action="/settings/quick" class="settings-form" id="quick-settings">
+      <input type="hidden" name="tab" id="settings-tab-input" value="{{ active_tab }}">
+
+      <div class="settings-panel" id="panel-search" role="tabpanel" aria-labelledby="tab-search" data-settings-panel="search">
+        <section class="form-section">
+          <div class="form-section-head">
+            <h2>Search</h2>
+            <span class="meta">search</span>
+          </div>
+          <div class="form-grid">
+            <div class="field field-full">
+              <label class="field-label" for="terms">Search terms <span class="field-key">search.terms</span></label>
+              <span class="field-hint">One per line. Each term is scraped separately; commas inside a line are preserved.</span>
+              <textarea id="terms" name="terms" rows="6" spellcheck="false">{{ terms_text }}</textarea>
+            </div>
+            <div class="field field-full">
+              <label class="field-label" for="locations">Locations <span class="field-key">search.locations</span></label>
+              <span class="field-hint">One per line. Commas inside a line are preserved (e.g. <code>Tokyo, Japan</code>).</span>
+              <textarea id="locations" name="locations" rows="3" spellcheck="false">{{ locations_text }}</textarea>
+            </div>
+            <div class="field field-narrow">
+              <label class="field-label" for="hours_old">Hours old <span class="field-key">search.hours_old</span></label>
+              <span class="field-hint">Only postings newer than this.</span>
+              <input type="number" id="hours_old" name="hours_old" min="1" max="720" step="1" value="{{ hours_old }}" required>
+            </div>
+            <div class="field field-narrow">
+              <label class="field-label" for="results_per_term">Results per term <span class="field-key">search.results_per_term</span></label>
+              <span class="field-hint">Cap on listings fetched for each term.</span>
+              <input type="number" id="results_per_term" name="results_per_term" min="1" max="1000" step="1" value="{{ results_per_term }}" required>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="form-section-head">
+            <h2>Reject words</h2>
+            <span class="meta">reject_words</span>
+          </div>
+          <p class="form-section-note">Postings whose title contains any of these are filtered out before classification. One per line.</p>
+          <label class="visually-hidden" for="reject_words">Reject words</label>
+          <textarea id="reject_words" name="reject_words" rows="6" spellcheck="false">{{ reject_words_text }}</textarea>
+        </section>
+      </div>
+
+      <div class="settings-panel" id="panel-filters" role="tabpanel" aria-labelledby="tab-filters" data-settings-panel="filters">
+        <section class="form-section">
+          <div class="form-section-head">
+            <h2>Custom filters</h2>
+            <span class="meta">filters</span>
+          </div>
+          <p class="form-section-note">Write any rule you want in plain English. The LLM checks every new posting's title and description against each filter and rejects a job when the posting states that requirement — a match shows the rule and the supporting quote as the rejection reason. Rules only apply to newly classified jobs on the next run.</p>
+          <div class="filter-templates" role="group" aria-label="Example filters">
+            <span class="meta">Start from an example:</span>
+            <button type="button" class="btn btn-small filter-template" data-template="Reject if the posting requires fluent or native Cantonese, or Cantonese as a working language. Mentioning it as a plus or preferred does not count.">Language requirement</button>
+            <button type="button" class="btn btn-small filter-template" data-template="Reject if the posting requires more than 5 years of experience.">Experience limit</button>
+            <button type="button" class="btn btn-small filter-template" data-template="Reject if the role is commission-only or primarily cold-calling sales.">Commission-only sales</button>
+            <button type="button" class="btn btn-small filter-template" data-template="Reject if the posting requires a work visa or right to work that I do not have.">Work authorisation</button>
+          </div>
+          <div class="filter-list" id="filter-list">
+            {% for filter_text in filters_list %}
+            <div class="filter-card">
+              <span class="filter-number" aria-hidden="true">{{ loop.index }}</span>
+              <label class="visually-hidden" for="filter-{{ loop.index }}">Custom filter {{ loop.index }}</label>
+              <textarea id="filter-{{ loop.index }}" name="filters" rows="2" maxlength="{{ max_filter_length }}" placeholder="e.g. Reject if the posting requires fluent Cantonese">{{ filter_text }}</textarea>
+              <button type="button" class="btn btn-small filter-remove" aria-label="Remove filter {{ loop.index }}">Remove</button>
+            </div>
+            {% else %}
+            <div class="filter-card">
+              <span class="filter-number" aria-hidden="true">1</span>
+              <label class="visually-hidden" for="filter-1">Custom filter 1</label>
+              <textarea id="filter-1" name="filters" rows="2" maxlength="{{ max_filter_length }}" placeholder="e.g. Reject if the posting requires fluent Cantonese"></textarea>
+              <button type="button" class="btn btn-small filter-remove" aria-label="Remove filter 1">Remove</button>
+            </div>
+            {% endfor %}
+          </div>
+          <div class="filter-actions">
+            <button type="button" class="btn btn-small" id="add-filter">+ Add filter</button>
+            <span class="meta" id="filter-count" aria-live="polite"></span>
+          </div>
+          <p class="form-section-note"><strong>Writing a good filter:</strong> one condition per card, say what counts as a requirement, and mention exceptions explicitly (for example “a plus does not count”). Vague rules like “no boring jobs” will be applied inconsistently. You can also edit the raw <code>config.yaml</code> on the Advanced tab.</p>
+          <template id="filter-card-template">
+            <div class="filter-card">
+              <span class="filter-number" aria-hidden="true"></span>
+              <label class="visually-hidden" for="">Custom filter</label>
+              <textarea name="filters" rows="2" maxlength="{{ max_filter_length }}" placeholder="e.g. Reject if the posting requires fluent Cantonese"></textarea>
+              <button type="button" class="btn btn-small filter-remove">Remove</button>
+            </div>
+          </template>
+          <input type="hidden" name="filters_present" value="1">
+        </section>
+      </div>
+
+      <div class="settings-panel" id="panel-llm" role="tabpanel" aria-labelledby="tab-llm" data-settings-panel="llm">
+        <section class="form-section">
+          <div class="form-section-head">
+            <h2>LLM</h2>
+            <span class="meta">ai · classification</span>
+          </div>
+          {% if ai_model == 'openrouter/free' %}
+          <div class="notice notice-warn">
+            <strong><code>openrouter/free</code> is not a fixed model.</strong>
+            It routes to the free pool and reasoning entries can spend the whole token budget thinking. Pin a specific model id before the next run.
+          </div>
+          {% endif %}
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label" for="model">Model <span class="field-key">ai.model</span></label>
+              <span class="field-hint">OpenAI-compatible model id, e.g. <code>deepseek-v4.1-flash</code>.</span>
+              <input type="text" id="model" name="model" value="{{ ai_model or '' }}" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label class="field-label" for="endpoint">Endpoint <span class="field-key">ai.endpoint</span></label>
+              <span class="field-hint">Chat-completions URL; OpenCode Go, OpenRouter or a local proxy.</span>
+              <input type="text" id="endpoint" name="endpoint" value="{{ ai_endpoint or '' }}" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field field-narrow">
+              <label class="field-label" for="enrich_batch_size">Enrich batch size <span class="field-key">ai.enrich_batch_size</span></label>
+              <span class="field-hint">Jobs per enrichment LLM call (1–50).</span>
+              <input type="number" id="enrich_batch_size" name="enrich_batch_size" min="1" max="50" step="1" value="{{ enrich_batch_size or 1 }}">
+            </div>
+            <div class="field field-narrow">
+              <label class="field-label" for="n_passes">Classification passes <span class="field-key">classification.n_passes</span></label>
+              <span class="field-hint">1 = primary vote; contradictory verdicts escalate to 3. Range 1–5.</span>
+              <input type="number" id="n_passes" name="n_passes" min="1" max="5" step="1" value="{{ n_passes or 1 }}">
+            </div>
+            <div class="field field-narrow">
+              <label class="field-label" for="batch_size">Classification batch <span class="field-key">classification.batch_size</span></label>
+              <span class="field-hint">Jobs per classification call (1–50). Higher shares the system prompt but gives each job less attention.</span>
+              <input type="number" id="batch_size" name="batch_size" min="1" max="50" step="1" value="{{ batch_size or 1 }}">
+            </div>
+            <div class="field field-narrow">
+              <label class="field-label" for="requeue_max_age_days">Requeue age <span class="field-key">classification.requeue_max_age_days</span></label>
+              <span class="field-hint">Days a failed row may be retried; 0 = no age bound.</span>
+              <input type="number" id="requeue_max_age_days" name="requeue_max_age_days" min="0" max="365" step="1" value="{{ requeue_max_age_days or 0 }}">
+            </div>
+            <div class="field field-full">
+              <span class="field-label">API key source</span>
+              <span class="field-hint">
+                {% if ai_key_env %}Read from <code>{{ ai_key_env }}</code> in <code>.env</code>{% else %}Read from the inline <code>ai.api_key</code> value{% endif %}; the key itself never lives in <code>config.yaml</code>.
+              </span>
+            </div>
+          </div>
+          <p class="form-section-note">
+            The daemon re-reads this section before every scheduled run and sends one 1024-token canary first. A bad model or endpoint records a failed run and skips the cycle instead of spending the budget on empty answers.
+          </p>
+        </section>
+      </div>
+
+      <div class="settings-panel" id="panel-industries" role="tabpanel" aria-labelledby="tab-industries" data-settings-panel="industries">
+        <section class="form-section">
+          <div class="form-section-head">
+            <h2>Desired industries</h2>
+            <span class="meta">desired_gics</span>
+          </div>
+          <p class="form-section-note">Pick sub-industries to keep. Choose a sector, then an industry group, then an industry; tick the sub-industries you want. Anything not selected is rejected.</p>
+          <div class="gics-picker">
+            <div class="gics-selected">
+              <div class="gics-selected-head">
+                <span class="field-label">Selected sub-industries</span>
+                <span class="meta" id="gics-count"></span>
+              </div>
+              <div class="gics-current" id="gics-current"></div>
+            </div>
+            <div class="gics-tools">
+              <label class="visually-hidden" for="gics-search">Search sub-industries</label>
+              <input type="search" class="gics-search" id="gics-search" placeholder="Search sub-industries…" autocomplete="off">
+              <div class="gics-actions">
+                <button type="button" class="btn btn-small" id="gics-select-all">Select all visible</button>
+                <button type="button" class="btn btn-small" id="gics-clear-all">Clear all</button>
+              </div>
+            </div>
+            <div class="gics-browser">
+              <div class="gics-col" id="gics-col-0">
+                <div class="gics-col-header">Sectors</div>
+                <div class="gics-col-items" id="gics-items-0"></div>
+              </div>
+              <div class="gics-col" id="gics-col-1">
+                <div class="gics-col-header">Industry groups</div>
+                <div class="gics-col-items" id="gics-items-1"></div>
+              </div>
+              <div class="gics-col" id="gics-col-2">
+                <div class="gics-col-header">Industries</div>
+                <div class="gics-col-items" id="gics-items-2"></div>
+              </div>
+              <div class="gics-col" id="gics-col-3">
+                <div class="gics-col-header">Sub-industries</div>
+                <div class="gics-col-items" id="gics-items-3"></div>
+              </div>
+            </div>
+          </div>
+          <textarea id="desired_gics" name="desired_gics" hidden>{{ desired_gics_text }}</textarea>
+        </section>
+      </div>
+
+      <div class="save-bar">
+        <p class="save-bar-text">Saving rewrites <code>config.yaml</code> from scratch, so comments in that file are lost. Use the Advanced tab to keep your own notes.</p>
+        <button type="submit" class="btn btn-primary">Save settings</button>
+      </div>
+    </form>
+
+    <section class="section settings-panel" id="panel-advanced" role="tabpanel" aria-labelledby="tab-advanced" data-settings-panel="advanced">
+      <div class="section-head">
+        <h2>Raw files</h2>
+        <span class="meta">Full control, comments included</span>
+      </div>
+      <div class="raw-grid">
+        <form class="form-section" method="post" action="/settings/save">
+          <input type="hidden" name="section" value="config">
+          <div class="form-section-head">
+            <h2>config.yaml</h2>
+            <span class="meta">scrape · classify · notify</span>
+          </div>
+          <label class="visually-hidden" for="config">config.yaml</label>
+          <textarea id="config" name="content" rows="18" spellcheck="false">{{ config_content }}</textarea>
+          <div class="raw-actions">
+            <button type="submit">Save config.yaml</button>
+          </div>
+        </form>
+
+        <form class="form-section" method="post" action="/settings/save">
+          <input type="hidden" name="section" value="profile">
+          <div class="form-section-head">
+            <h2>profile.yaml</h2>
+            <span class="meta">classification pivots</span>
+          </div>
+          <label class="visually-hidden" for="profile">profile.yaml</label>
+          <textarea id="profile" name="content" rows="18" spellcheck="false">{{ profile_content }}</textarea>
+          <div class="raw-actions">
+            <button type="submit">Save profile.yaml</button>
+          </div>
+        </form>
+      </div>
+    </section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function() {
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[data-settings-tab]'));
+  var panels = Array.prototype.slice.call(document.querySelectorAll('[data-settings-panel]'));
+  var quickForm = document.getElementById('quick-settings');
+  var tabInput = document.getElementById('settings-tab-input');
+
+  function activate(name, focus) {
+    if (!name) name = 'search';
+    tabs.forEach(function(tab) {
+      var selected = tab.dataset.settingsTab === name;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      if (selected && focus) tab.focus();
+    });
+    panels.forEach(function(panel) {
+      panel.hidden = panel.dataset.settingsPanel !== name;
+    });
+    var advanced = name === 'advanced';
+    if (quickForm) quickForm.hidden = advanced;
+    if (tabInput) tabInput.value = name;
+    if (window.history && window.history.replaceState) {
+      var url = new URL(window.location.href);
+      if (name === 'search') url.searchParams.delete('tab');
+      else url.searchParams.set('tab', name);
+      window.history.replaceState(null, '', url);
+    }
+  }
+
+  tabs.forEach(function(tab, index) {
+    tab.addEventListener('click', function() { activate(tab.dataset.settingsTab); });
+    tab.addEventListener('keydown', function(event) {
+      if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+      event.preventDefault();
+      var offset = event.key === 'ArrowRight' ? 1 : -1;
+      var next = tabs[(index + offset + tabs.length) % tabs.length];
+      activate(next.dataset.settingsTab, true);
+    });
+  });
+
+  activate({{ active_tab|tojson }});
+})();
+
+(function() {
+  const MAX_FILTERS = {{ max_filters }};
+  const list = document.getElementById('filter-list');
+  const template = document.getElementById('filter-card-template');
+  const addBtn = document.getElementById('add-filter');
+  const countEl = document.getElementById('filter-count');
+  if (!list || !template || !addBtn) return;
+
+  function cards() {
+    return Array.prototype.slice.call(list.querySelectorAll('.filter-card'));
+  }
+
+  function refresh() {
+    const items = cards();
+    items.forEach(function(card, i) {
+      const n = i + 1;
+      const num = card.querySelector('.filter-number');
+      if (num) num.textContent = String(n);
+      const ta = card.querySelector('textarea');
+      const label = card.querySelector('label');
+      const remove = card.querySelector('.filter-remove');
+      if (ta) ta.id = 'filter-' + n;
+      if (label) {
+        label.setAttribute('for', 'filter-' + n);
+        label.textContent = 'Custom filter ' + n;
+      }
+      if (remove) remove.setAttribute('aria-label', 'Remove filter ' + n);
+    });
+    if (countEl) {
+      countEl.textContent = items.length + ' of ' + MAX_FILTERS + ' filters';
+    }
+    addBtn.disabled = items.length >= MAX_FILTERS;
+    Array.prototype.forEach.call(
+      document.querySelectorAll('.filter-template'),
+      function(btn) { btn.disabled = items.length >= MAX_FILTERS; }
+    );
+  }
+
+  function addCard(text, focus) {
+    if (cards().length >= MAX_FILTERS) return null;
+    const fragment = template.content.cloneNode(true);
+    const card = fragment.querySelector('.filter-card');
+    const ta = card.querySelector('textarea');
+    if (text) ta.value = text;
+    list.appendChild(fragment);
+    refresh();
+    if (focus) {
+      const added = cards()[cards().length - 1];
+      const addedText = added && added.querySelector('textarea');
+      if (addedText) {
+        addedText.focus();
+        addedText.setSelectionRange(addedText.value.length, addedText.value.length);
+      }
+    }
+    return card;
+  }
+
+  addBtn.addEventListener('click', function() { addCard('', true); });
+
+  list.addEventListener('click', function(event) {
+    const btn = event.target.closest('.filter-remove');
+    if (!btn) return;
+    const card = btn.closest('.filter-card');
+    if (!card) return;
+    const items = cards();
+    if (items.length <= 1) {
+      const ta = card.querySelector('textarea');
+      if (ta) ta.value = '';
+      if (ta) ta.focus();
+      refresh();
+      return;
+    }
+    const index = items.indexOf(card);
+    card.remove();
+    refresh();
+    const remaining = cards();
+    const target = remaining[Math.min(index, remaining.length - 1)];
+    const targetText = target && target.querySelector('textarea');
+    if (targetText) targetText.focus();
+    else addBtn.focus();
+  });
+
+  Array.prototype.forEach.call(
+    document.querySelectorAll('.filter-template'),
+    function(btn) {
+      btn.addEventListener('click', function() {
+        const text = btn.dataset.template || '';
+        const items = cards();
+        if (items.length === 1) {
+          const only = items[0].querySelector('textarea');
+          if (only && !only.value.trim()) {
+            only.value = text;
+            only.focus();
+            refresh();
+            return;
+          }
+        }
+        addCard(text, true);
+      });
+    }
+  );
+
+  refresh();
+})();
+
+(function() {
+  const DATA = {{ gics_tree_json|safe }};
+  const CURRENT = (document.getElementById('desired_gics').value || '').split(/[,\n]/).map(s=>s.trim()).filter(Boolean);
+  let selected = new Set(CURRENT);
+  let colStack = []; // [{data, index}]
+
+  function renderPlaceholder(colIdx) {
+    const container = document.getElementById('gics-items-' + colIdx);
+    container.replaceChildren();
+    const hint = document.createElement('div');
+    hint.className = 'gics-empty';
+    hint.textContent = ['', 'Select a sector', 'Select an industry group', 'Select an industry'][colIdx];
+    container.appendChild(hint);
+  }
+
+  function renderCol(colIdx, items, label) {
+    const container = document.getElementById('gics-items-' + colIdx);
+    const header = container.previousElementSibling;
+    header.textContent = label;
+    container.replaceChildren();
+    // Clear deeper columns
+    for (let i = colIdx + 1; i < 4; i++) {
+      document.getElementById('gics-items-' + i).replaceChildren();
+      document.getElementById('gics-col-' + i).querySelector('.gics-col-header').textContent = ['Sectors','Industry groups','Industries','Sub-industries'][i];
+      renderPlaceholder(i);
+    }
+    if (!items.length && colIdx < 3) {
+      renderPlaceholder(colIdx);
+      return;
+    }
+    items.forEach(item => {
+      const div = document.createElement('div');
+      div.className = 'gics-item';
+      if (item.c && selected.has(item.c)) div.classList.add('selected');
+      if (colIdx < 3) {
+        // Parent level — click to expand
+        const arrow = document.createElement('span');
+        arrow.className = 'gics-expand';
+        arrow.textContent = '▸ ';
+        div.appendChild(arrow);
+        const name = document.createElement('span');
+        name.className = 'gics-name';
+        name.textContent = item.n;
+        div.appendChild(name);
+        const code = document.createElement('span');
+        code.className = 'gics-code';
+        code.textContent = item.c;
+        div.appendChild(code);
+        div.addEventListener('click', function() {
+          colStack.length = colIdx;
+          colStack.push({data: items, idx: items.indexOf(item)});
+          expandItem(colIdx, item);
+        });
+      } else {
+        // Sub-industry level — checkbox
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'gics-check';
+        cb.checked = selected.has(item.c);
+        cb.onchange = function() {
+          if (this.checked) selected.add(item.c); else selected.delete(item.c);
+          div.classList.toggle('selected', this.checked);
+          syncHidden();
+        };
+        div.appendChild(cb);
+        const name = document.createElement('span');
+        name.className = 'gics-name';
+        name.textContent = item.n;
+        div.appendChild(name);
+        const code = document.createElement('span');
+        code.className = 'gics-code';
+        code.textContent = item.c;
+        div.appendChild(code);
+      }
+      container.appendChild(div);
+    });
+    // Highlight selected parent in breadcrumb
+    if (colStack.length > 0 && colIdx < colStack.length) {
+      const items2 = container.children;
+      const idx = colStack[colIdx].idx;
+      if (idx >= 0 && idx < items2.length) items2[idx].classList.add('selected');
+    }
+  }
+
+  function expandItem(colIdx, item) {
+    if (colIdx === 0) {
+      // Sector → show groups
+      renderCol(1, item.g || [], item.n);
+    } else if (colIdx === 1) {
+      // Group → show industries
+      renderCol(2, item.i || [], item.n);
+    } else if (colIdx === 2) {
+      // Industry → show sub-industries
+      renderCol(3, item.s || [], item.n);
+    }
+  }
+
+  function syncHidden() {
+    document.getElementById('desired_gics').value = Array.from(selected).sort().join(',');
+    renderCurrent();
+  }
+
+  function renderCurrent() {
+    const el = document.getElementById('gics-current');
+    const counter = document.getElementById('gics-count');
+    el.replaceChildren();
+    if (counter) counter.textContent = selected.size === 0 ? '' : selected.size + ' selected';
+    if (selected.size === 0) return;
+    // Find names for selected codes
+    const names = {};
+    DATA.forEach(s => (s.g||[]).forEach(g => (g.i||[]).forEach(i => (i.s||[]).forEach(sub => { if (selected.has(sub.c)) names[sub.c] = sub.n; }))));
+    Array.from(selected).sort().forEach(code => {
+      const label = names[code] || code;
+      const tag = document.createElement('span');
+      tag.className = 'gics-tag';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = label;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'remove';
+      remove.setAttribute('aria-label', 'Remove ' + label);
+      remove.textContent = '×';
+      remove.addEventListener('click', function() { window.gicsRemove(code); });
+      tag.appendChild(nameSpan);
+      tag.appendChild(document.createTextNode(' '));
+      tag.appendChild(remove);
+      el.appendChild(tag);
+    });
+  }
+
+  // Search
+  document.getElementById('gics-search').oninput = function() {
+    const q = this.value.toLowerCase().trim();
+    if (!q) return;
+    const results = [];
+    DATA.forEach(s => (s.g||[]).forEach(g => (g.i||[]).forEach(i => (i.s||[]).forEach(sub => {
+      if (sub.n.toLowerCase().includes(q) || sub.c.includes(q)) results.push(sub);
+    }))));
+    renderCol(3, results.slice(0, 50), results.length > 0 ? 'Search: ' + q + ' (' + results.length + ')' : 'No results');
+  };
+
+  // Global functions
+  window.gicsSelectAll = function() {
+    const col = document.getElementById('gics-items-3');
+    col.querySelectorAll('.gics-check').forEach(cb => { cb.checked = true; cb.closest('.gics-item').classList.add('selected'); });
+    col.querySelectorAll('.gics-item').forEach(item => {
+      const code = item.querySelector('.gics-code');
+      if (code) selected.add(code.textContent);
+    });
+    syncHidden();
+  };
+  window.gicsClearAll = function() {
+    selected.clear();
+    document.querySelectorAll('.gics-check').forEach(cb => { cb.checked = false; cb.closest('.gics-item').classList.remove('selected'); });
+    syncHidden();
+  };
+  window.gicsRemove = function(code) {
+    selected.delete(code);
+    document.querySelectorAll('.gics-item').forEach(item => {
+      const codeEl = item.querySelector('.gics-code');
+      if (codeEl && codeEl.textContent === code) {
+        const cb = item.querySelector('.gics-check');
+        if (cb) { cb.checked = false; item.classList.remove('selected'); }
+      }
+    });
+    syncHidden();
+  };
+
+  const selectAllBtn = document.getElementById('gics-select-all');
+  if (selectAllBtn) selectAllBtn.addEventListener('click', function() { window.gicsSelectAll(); });
+  const clearAllBtn = document.getElementById('gics-clear-all');
+  if (clearAllBtn) clearAllBtn.addEventListener('click', function() { window.gicsClearAll(); });
+
+  // Init: render sectors in column 0
+  renderCol(0, DATA, 'Sectors');
+  renderPlaceholder(1);
+  renderPlaceholder(2);
+  renderPlaceholder(3);
+  renderCurrent();
+})();
+</script>
+{% endblock %}

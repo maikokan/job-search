@@ -1,0 +1,76 @@
+{% set nr = next_run() %}
+<aside class="sidebar">
+  <a class="brand" href="/">
+    <span class="brand-mark" aria-hidden="true">
+      <img src="/static/favicon-96x96.png" width="20" height="20" alt="">
+    </span>
+    <span>Job Search</span>
+  </a>
+  <nav aria-label="Main">
+    <a href="/" class="{% if active_page == 'jobs' %}active{% endif %}"{% if active_page == 'jobs' %} aria-current="page"{% endif %}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="12" height="8.5" rx="1.5"/><path d="M6 4.5V3.6A1.6 1.6 0 0 1 7.6 2h.8A1.6 1.6 0 0 1 10 3.6v.9"/></svg>
+      <span>Inbox</span>
+      <span class="nav-count" title="{{ '{:,}'.format(status_counts.approved) }} approved">{{ "{:,}".format(status_counts.approved) }}</span>
+    </a>
+    <a href="/ui" class="{% if active_page == 'dashboard' %}active{% endif %}"{% if active_page == 'dashboard' %} aria-current="page"{% endif %}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>
+      <span>Dashboard</span>
+    </a>
+    <a href="/runs" class="{% if active_page == 'runs' %}active{% endif %}"{% if active_page == 'runs' %} aria-current="page"{% endif %}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.75"/><path d="M8 5v3.2l2.1 1.3"/></svg>
+      <span>Runs</span>
+    </a>
+    <a href="/settings" class="{% if active_page == 'settings' %}active{% endif %}"{% if active_page == 'settings' %} aria-current="page"{% endif %}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.2h11M2.5 10.8h11"/><circle cx="6" cy="5.2" r="1.7"/><circle cx="10.4" cy="10.8" r="1.7"/></svg>
+      <span>Settings</span>
+    </a>
+  </nav>
+  <div class="sidebar-foot">
+    <div class="run-status {% if is_running %}is-running{% endif %}">
+      <div class="label">Pipeline</div>
+      <div class="state">
+        <span class="indicator" aria-hidden="true"></span>
+        <span>
+          {% if is_running %}
+            {% if run_mode == 'scheduled' %}Scheduled run{% else %}Running{% endif %}
+          {% else %}Idle{% endif %}
+        </span>
+      </div>
+      {% if is_running %}
+        {% if run_stage %}
+        <div class="run-stage">{{ run_stage }}</div>
+        {% endif %}
+        {% if can_stop %}
+        <form method="post" action="/run/stop">
+          <button type="submit" class="btn btn-stop">Stop</button>
+        </form>
+        {% else %}
+        <div class="run-note">Started by the scheduler; manage it from the shell.</div>
+        {% endif %}
+      {% else %}
+      <form method="post" action="/run" id="run-now-form">
+        <button type="submit" class="btn btn-primary">Run now</button>
+      </form>
+      {% endif %}
+      <div class="run-meta">
+        {% if last_completed_run %}
+        <a href="/runs" title="{{ format_dt(last_completed_run.started_at) }}">
+          Last run {{ rel_time(last_completed_run.started_at) }}
+          {% if last_completed_run.error %}
+          · <span class="run-failed">failed</span>
+          {% elif last_completed_run.finished_at %}
+          · {{ calc_duration(last_completed_run.started_at, last_completed_run.finished_at) }}
+          {% endif %}
+        </a>
+        {% else %}
+        <span>No runs yet</span>
+        {% endif %}
+        <span>Next {{ nr.label }}{% if nr.sub != '—' %} <span class="muted">{{ nr.sub }}</span>{% endif %}</span>
+      </div>
+    </div>
+    <div class="sidebar-stats">
+      <span><strong>{{ "{:,}".format(status_counts.all) }}</strong> jobs</span>
+      <span><strong>{{ db_size() }}</strong></span>
+    </div>
+  </div>
+</aside>
