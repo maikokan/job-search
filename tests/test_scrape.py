@@ -580,37 +580,79 @@ def _patch_jobspy_description(
 URL = "https://www.linkedin.com/jobs/view/123456789/"
 
 
-def test_fetch_description_403_warning_raises_description_rate_limited(
+def test_fetch_description_403_warning_raises_description_blocked(
     monkeypatch,
 ):
     _patch_jobspy_description(
         monkeypatch,
         warnings=["job 123456789: response status code 403 (blocked: use a proxy)"],
     )
-    with pytest.raises(scrape.DescriptionRateLimited):
+    with pytest.raises(scrape.DescriptionBlocked):
         scrape.fetch_linkedin_description(URL)
 
 
-def test_fetch_description_authwall_redirect_raises_description_rate_limited(
+def test_fetch_description_authwall_redirect_raises_description_blocked(
     monkeypatch,
 ):
     _patch_jobspy_description(
         monkeypatch,
         warnings=["job 123456789: redirected to /authwall"],
     )
-    with pytest.raises(scrape.DescriptionRateLimited):
+    with pytest.raises(scrape.DescriptionBlocked):
         scrape.fetch_linkedin_description(URL)
 
 
-def test_fetch_description_403_exception_raises_description_rate_limited(
+def test_fetch_description_403_exception_raises_description_blocked(
     monkeypatch,
 ):
     _patch_jobspy_description(
         monkeypatch,
         raises=ValueError("response status code 403 (blocked: use a proxy)"),
     )
-    with pytest.raises(scrape.DescriptionRateLimited):
+    with pytest.raises(scrape.DescriptionBlocked):
         scrape.fetch_linkedin_description(URL)
+
+
+def test_backfill_skips_blocked_page_and_keeps_draining_queue(monkeypatch):
+    from src import scrape
+
+    calls = []
+
+    def fake_fetch(url):
+        calls.append(url)
+        if url.endswith("/blocked"):
+            raise scrape.DescriptionBlocked("403")
+        return "A good finance internship description for the candidate."
+
+    monkeypatch.setattr(scrape, "fetch_linkedin_description", fake_fetch)
+    monkeypatch.setattr(scrape, "_sleep", lambda *_: None)
+    jobs = [
+        {"id": "1", "url": "https://x/blocked", "description": ""},
+        {"id": "2", "url": "https://x/good", "description": ""},
+    ]
+    assert scrape.backfill_missing_descriptions(jobs, max_jobs=5) == 1
+    assert len(calls) == 2
+    assert jobs[0]["description"] == ""
+    assert "good finance" in jobs[1]["description"]
+
+
+def test_backfill_stops_after_consecutive_blocked_pages(monkeypatch):
+    from src import scrape
+
+    calls = []
+
+    def fake_fetch(url):
+        calls.append(url)
+        raise scrape.DescriptionBlocked("403")
+
+    monkeypatch.setattr(scrape, "fetch_linkedin_description", fake_fetch)
+    monkeypatch.setattr(scrape, "_sleep", lambda *_: None)
+    jobs = [
+        {"id": str(i), "url": f"https://x/{i}", "description": ""}
+        for i in range(20)
+    ]
+    assert scrape.backfill_missing_descriptions(jobs, max_jobs=20) == 0
+    assert len(calls) == scrape.MAX_CONSECUTIVE_PAGE_BLOCKS
 
 
 def test_fetch_description_generic_error_is_best_effort_none(monkeypatch):

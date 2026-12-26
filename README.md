@@ -244,7 +244,7 @@ post-classification override mismatches (8 `company_blocked`, 3
 
 ## Tests
 
-`uv run pytest` — currently **581 passed, 8 xfailed**; `ruff check src/ tests/`
+`uv run pytest` — currently **583 passed, 8 xfailed**; `ruff check src/ tests/`
 and `mypy src/` are clean. The 8 xfails document removed capabilities
 (legacy `rejections.db`
 import, `rejected_gics`, `migrate config`/`cmd_migrate_config`,

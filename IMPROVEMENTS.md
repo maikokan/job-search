@@ -183,7 +183,7 @@ June-era code that no longer stamps them — so **every new install**
   digest state writes are atomic. Blocked-company hints and notification dedup
   resolve canonical aliases/variants; requeue/review/deferred selectors carry
   `company_key`.
-- **Current test suite:** 581 passed, 8 xfailed; `ruff check src/ tests/` and
+- **Current test suite:** 583 passed, 8 xfailed; `ruff check src/ tests/` and
   `mypy src/` are clean. Package version 1.4.0.
 
 ### Earlier passes

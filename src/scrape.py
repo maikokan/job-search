@@ -597,6 +597,14 @@ class DescriptionRateLimited(Exception):
     """A job-page description read was throttled; stop the backfill batch."""
 
 
+class DescriptionBlocked(Exception):
+    """One job page was blocked/authwalled; skip it and keep draining the queue."""
+
+
+# Stop the batch if individual blocked pages suggest a broader IP block.
+MAX_CONSECUTIVE_PAGE_BLOCKS = 8
+
+
 def _is_blocking_message(text: str) -> bool:
     """True for rate-limit/blocked/authwall messages on a page read."""
     return bool(_RATE_LIMIT_RE.search(text) or _BLOCKED_RE.search(text))
@@ -647,20 +655,22 @@ def fetch_linkedin_description(
         )
         details = scraper._fetch_details(job_id)
     except Exception as e:
-        if _is_blocking_message(str(e)):
-            raise DescriptionRateLimited(str(e)) from e
+        message = str(e)
+        if _RATE_LIMIT_RE.search(message):
+            raise DescriptionRateLimited(message) from e
+        if _BLOCKED_RE.search(message):
+            raise DescriptionBlocked(message) from e
         logger.warning("description backfill %s failed: %s", job_id, e)
         return None
     # JobSpy 1.5.0 records an unreadable page in scraper.warnings instead of
-    # raising. A 429/403/authwall there means "stop asking for a while", not
-    # "this job has no description".
-    if any(
-        _is_blocking_message(str(message))
-        for message in getattr(scraper, "warnings", [])
-    ):
-        raise DescriptionRateLimited(
-            "job page read was rate limited or blocked"
-        )
+    # raising. 429/rate-limit means stop the batch; 403/authwall is often
+    # per-posting and should not starve every job behind it (backfill applies
+    # a consecutive-block circuit breaker instead).
+    warnings = [str(m) for m in getattr(scraper, "warnings", [])]
+    if any(_RATE_LIMIT_RE.search(m) for m in warnings):
+        raise DescriptionRateLimited("; ".join(warnings)[:300])
+    if any(_BLOCKED_RE.search(m) for m in warnings):
+        raise DescriptionBlocked("; ".join(warnings)[:300])
     description = details.get("description")
     if not description:
         return None
@@ -684,6 +694,7 @@ def backfill_missing_descriptions(
     """
     filled = 0
     attempted = 0
+    blocked_streak = 0
     for job in jobs:
         if len(job.get("description") or "") >= min_chars:
             continue
@@ -707,7 +718,23 @@ def backfill_missing_descriptions(
                 e,
             )
             break
+        except DescriptionBlocked as e:
+            blocked_streak += 1
+            logger.warning(
+                "description page blocked (%d consecutive): %s",
+                blocked_streak,
+                e,
+            )
+            if blocked_streak >= MAX_CONSECUTIVE_PAGE_BLOCKS:
+                logger.warning(
+                    "description backfill stopping after %d consecutive blocked pages",
+                    blocked_streak,
+                )
+                break
+            _sleep(random.uniform(0.5, 1.0))
+            continue
         if description and len(description.strip()) >= 20:
+            blocked_streak = 0
             job["description"] = description
             filled += 1
             if runlog:
@@ -719,6 +746,8 @@ def backfill_missing_descriptions(
                 )
             # One request/second-ish; this is a repair path, not a scraper.
             _sleep(random.uniform(1.0, 2.0))
+        else:
+            blocked_streak = 0
     return filled
 
 
