@@ -339,7 +339,7 @@ def test_board_warnings_are_capped_and_rate_limits_detected():
     assert len(log.events) == scrape.MAX_BOARD_WARNINGS
 
 
-def test_backfill_stops_on_a_rate_limited_page(monkeypatch):
+def test_backfill_stops_on_consecutive_rate_limited_pages(monkeypatch):
     from src import scrape
 
     calls = []
@@ -352,10 +352,33 @@ def test_backfill_stops_on_a_rate_limited_page(monkeypatch):
     monkeypatch.setattr(scrape, "_sleep", lambda *_: None)
     jobs = [
         {"id": str(i), "url": f"https://x/{i}", "description": ""}
-        for i in range(5)
+        for i in range(10)
     ]
-    assert scrape.backfill_missing_descriptions(jobs, max_jobs=5) == 0
-    assert len(calls) == 1
+    assert scrape.backfill_missing_descriptions(jobs, max_jobs=10) == 0
+    assert len(calls) == scrape.MAX_CONSECUTIVE_RATE_LIMITED_PAGES
+
+
+def test_backfill_skips_intermittent_rate_limited_page(monkeypatch):
+    from src import scrape
+
+    calls = []
+
+    def fake_fetch(url):
+        calls.append(url)
+        if url.endswith("/limited"):
+            raise scrape.DescriptionRateLimited("429")
+        return "A good finance internship description for the candidate."
+
+    monkeypatch.setattr(scrape, "fetch_linkedin_description", fake_fetch)
+    monkeypatch.setattr(scrape, "_sleep", lambda *_: None)
+    jobs = [
+        {"id": "1", "url": "https://x/limited", "description": ""},
+        {"id": "2", "url": "https://x/good", "description": ""},
+    ]
+    assert scrape.backfill_missing_descriptions(jobs, max_jobs=5) == 1
+    assert len(calls) == 2
+    assert jobs[0]["description"] == ""
+    assert "good finance" in jobs[1]["description"]
 
 
 # --- Broader board failure detection (403 / blocked / generic / 429) ------

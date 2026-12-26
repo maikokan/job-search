@@ -601,8 +601,9 @@ class DescriptionBlocked(Exception):
     """One job page was blocked/authwalled; skip it and keep draining the queue."""
 
 
-# Stop the batch if individual blocked pages suggest a broader IP block.
+# Stop the batch if individual blocked/429 pages suggest a broader IP block.
 MAX_CONSECUTIVE_PAGE_BLOCKS = 8
+MAX_CONSECUTIVE_RATE_LIMITED_PAGES = 3
 
 
 def _is_blocking_message(text: str) -> bool:
@@ -695,6 +696,8 @@ def backfill_missing_descriptions(
     filled = 0
     attempted = 0
     blocked_streak = 0
+    rate_streak = 0
+    failure_streak = 0
     for job in jobs:
         if len(job.get("description") or "") >= min_chars:
             continue
@@ -712,29 +715,53 @@ def backfill_missing_descriptions(
             else:
                 description = fetch_linkedin_description(url)
         except DescriptionRateLimited as e:
+            # Individual job pages intermittently 429 even when neighbours
+            # load; skip them, but stop if the limit looks sustained.
+            rate_streak += 1
+            failure_streak += 1
+            blocked_streak = 0
             logger.warning(
-                "description backfill stopped after %d request(s): %s",
-                attempted,
+                "description page rate-limited (%d consecutive, %d total): %s",
+                rate_streak,
+                failure_streak,
                 e,
             )
-            break
+            if (
+                rate_streak >= MAX_CONSECUTIVE_RATE_LIMITED_PAGES
+                or failure_streak >= MAX_CONSECUTIVE_PAGE_BLOCKS
+            ):
+                logger.warning(
+                    "description backfill stopping after %d failed page(s)",
+                    failure_streak,
+                )
+                break
+            _sleep(random.uniform(0.5, 1.0))
+            continue
         except DescriptionBlocked as e:
             blocked_streak += 1
+            failure_streak += 1
+            rate_streak = 0
             logger.warning(
-                "description page blocked (%d consecutive): %s",
+                "description page blocked (%d consecutive, %d total): %s",
                 blocked_streak,
+                failure_streak,
                 e,
             )
-            if blocked_streak >= MAX_CONSECUTIVE_PAGE_BLOCKS:
+            if (
+                blocked_streak >= MAX_CONSECUTIVE_PAGE_BLOCKS
+                or failure_streak >= MAX_CONSECUTIVE_PAGE_BLOCKS
+            ):
                 logger.warning(
-                    "description backfill stopping after %d consecutive blocked pages",
-                    blocked_streak,
+                    "description backfill stopping after %d failed page(s)",
+                    failure_streak,
                 )
                 break
             _sleep(random.uniform(0.5, 1.0))
             continue
         if description and len(description.strip()) >= 20:
             blocked_streak = 0
+            rate_streak = 0
+            failure_streak = 0
             job["description"] = description
             filled += 1
             if runlog:
@@ -748,6 +775,8 @@ def backfill_missing_descriptions(
             _sleep(random.uniform(1.0, 2.0))
         else:
             blocked_streak = 0
+            rate_streak = 0
+            failure_streak = 0
     return filled
 
 

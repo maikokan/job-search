@@ -156,16 +156,20 @@
   `classify.requeue_description_backfill`); post-scrape backfill remains
   skipped when the search was throttled, so new jobs defer to the next run's
   fresh-quota prefetch. Individual 403/authwall pages raise
-  `DescriptionBlocked` and are skipped so one bad listing cannot starve the
-  queue; 8 consecutive blocks trip a circuit breaker, while true 429
-  throttling still stops the batch. Prefetch failures are logged, never fatal.
-  Added regression tests for post-scrape skip, pre-scrape prefetch, per-job
-  blocked-page skip, and consecutive-block circuit breaker.
+  `DescriptionBlocked` and skipped so one bad listing cannot starve the queue;
+  individual per-page 429s are also skipped rather than aborting the batch
+  (empirically 10/12 pages load between 429s). Three consecutive rate-limited
+  pages or 8 consecutive failed/blocked pages stop the batch as a circuit
+  breaker. Live catch-up filled 71 descriptions and classified them (70 reject,
+  1 approved+notified), with the remaining backlog draining on fresh-quota
+  cycles. Prefetch failures are logged, never fatal. Added regression tests
+  for post-scrape skip, pre-scrape prefetch, per-job blocked-page skip,
+  intermittent 429 skip, and both circuit breakers.
 
 ### Tests and packaging
 
 - Package version `1.4.0`; `install.sh` completions updated. Test suite:
-  **583 passed, 8 xfailed**; `ruff check src/ tests/` and `mypy src/` are
+  **584 passed, 8 xfailed**; `ruff check src/ tests/` and `mypy src/` are
   clean. Added coverage for dry-run touching no DB, atomic config-write
   failure, malformed-config quick-save refusal, unusable-AI refusal,
   quiet-run requeue, alias blocked hints/canonical dedup, strict/empty evidence
