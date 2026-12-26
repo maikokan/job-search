@@ -383,7 +383,7 @@ visible to agents). Historical session notes only — not code.
 ## Tests
 
 `tests/` exists and is the safety net: `uv run pytest` (the dev group is
-installed by `uv sync`). Current state: **579 passed, 8 xfailed**;
+installed by `uv sync`). Current state: **580 passed, 8 xfailed**;
 `ruff check src/ tests/` and `mypy src/` are clean.
 
 Eight tests are `xfail(strict=False, reason="…")`: each records a capability
@@ -663,7 +663,12 @@ what used to make this file and the code disagree.
   `linkedin_fetch_description: false`; the search returns cards, and
   `backfill_missing_descriptions` fetches missing descriptions before
   classification up to `scrapers.description_backfill_max` (default 200,
-  `DESCRIPTION_BACKFILL_MAX`). A job that still has no usable description is
+  `DESCRIPTION_BACKFILL_MAX`). A search-level 429 sets
+  `scrape_stats.description_rate_limited` but no longer skips the whole
+  backfill pass (individual page reads often still succeed): the pipeline
+  emits `scrape.description.backfill_throttled` and runs the normal capped
+  backfill, which stops only on an actual `DescriptionRateLimited` page
+  response. Only the remaining description-less jobs are deferred. A job that still has no usable description is
   stored `unknown` with **no decision** and retried on a later run; it is
   never rejected from its title alone. The orphan backfill (`--backfill`)
   path also backfills descriptions first, uses the configured

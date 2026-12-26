@@ -2078,3 +2078,46 @@ def test_blocked_company_hint_and_dedup_resolve_aliases(tmp_path):
     }])
     conn.close()
     assert job_id(job["url"]) in dups
+
+
+def test_backfill_still_runs_when_search_was_rate_limited(monkeypatch, tmp_path):
+    """Search 429s must not starve description backfill for the whole queue."""
+    db_path = str(tmp_path / "jobs.db")
+    conn = setup_database(db_path)
+    pipe = Pipeline(
+        _config(db_path, terms=["intern"], locations=["Hong Kong"]),
+        _validated([40203010]),
+        no_ai=False,
+        dry_run=False,
+    )
+    pipe._scrape_description_rate_limited = True
+    called = {}
+
+    def fake_backfill(jobs, **kwargs):
+        called["max_jobs"] = kwargs.get("max_jobs")
+        for j in jobs:
+            j["description"] = "A real role description fetched from the page."
+        return len(jobs)
+
+    events = []
+
+    class Log:
+        def event(self, etype, **kwargs):
+            events.append((etype, kwargs))
+
+    monkeypatch.setattr(
+        "src.pipeline.backfill_missing_descriptions", fake_backfill
+    )
+    jobs = [{
+        "id": job_id("http://example.com/search-429"),
+        "title": "Analyst",
+        "company": "GS",
+        "location": "Hong Kong",
+        "url": "http://example.com/search-429",
+        "description": "",
+    }]
+    filled = pipe._backfill_descriptions(conn, jobs, runlog=Log())
+    assert filled == 1
+    assert called["max_jobs"] == 1
+    assert any(e[0] == "scrape.description.backfill_throttled" for e in events)
+    conn.close()

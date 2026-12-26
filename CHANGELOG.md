@@ -145,10 +145,21 @@
   hits), and only 11 status/decision mismatches (deliberate blocked/GICS
   overrides). Remediation reports are kept under `/root/job-search-backups/`.
 
+### Deployment follow-up
+
+- The first scheduled runs after rollout hit search-term LinkedIn 429 storms
+  that set `description_rate_limited` and skipped the entire description
+  backfill, leaving all 541 newly scraped jobs in `unknown` with no decisions.
+  Search-level throttling now only logs `scrape.description.backfill_throttled`
+  and still attempts the capped backfill; the backfill stops on the first
+  actual rate-limited page read. Jobs that remain description-less are
+  deferred, as before; existing `unknown` rows are requeued on subsequent runs.
+  Added a regression test (`test_backfill_still_runs_when_search_was_rate_limited`).
+
 ### Tests and packaging
 
 - Package version `1.4.0`; `install.sh` completions updated. Test suite:
-  **579 passed, 8 xfailed**; `ruff check src/ tests/` and `mypy src/` are
+  **580 passed, 8 xfailed**; `ruff check src/ tests/` and `mypy src/` are
   clean. Added coverage for dry-run touching no DB, atomic config-write
   failure, malformed-config quick-save refusal, unusable-AI refusal,
   quiet-run requeue, alias blocked hints/canonical dedup, strict/empty evidence

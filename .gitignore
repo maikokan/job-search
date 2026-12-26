@@ -117,6 +117,7 @@ data/*.db
 data/*.db-shm
 data/*.db-wal
 data/*.db.bak
+data/*.run.lock
 data/.last_unknowns_digest.json
 data/.last_review_digest.json
 data/.run_status.json

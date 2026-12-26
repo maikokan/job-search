@@ -414,24 +414,28 @@ class Pipeline:
         """Fetch missing descriptions before classification.
 
         Uses the configured per-run cap (DESCRIPTION_BACKFILL_MAX by default)
-        and stops cleanly when the page reads are rate limited; jobs that
-        remain description-less are deferred by the caller rather than
-        classified from their title alone.
+        and stops cleanly when the page reads themselves are rate limited.
+        A search-level 429 does not skip the whole pass (page reads can still
+        succeed); jobs that remain description-less are deferred by the
+        caller rather than classified from their title alone.
         """
         if self.dry_run or not jobs:
             return 0
         missing = [j for j in jobs if not self._has_description(j)]
         if not missing:
             return 0
-        if getattr(self, "_scrape_description_rate_limited", False):
-            if runlog:
-                runlog.event(
-                    "scrape.description.backfill_skipped",
-                    stage="scrape",
-                    reason="rate_limited",
-                    jobs_missing=len(missing),
-                )
-            return 0
+        if getattr(self, "_scrape_description_rate_limited", False) and runlog:
+            # A search-level 429 does not mean individual page reads are
+            # blocked (empirically they often still succeed). Do not starve
+            # the whole queue by skipping backfill: attempt it within the
+            # normal cap; backfill_missing_descriptions stops on the first
+            # actual DescriptionRateLimited response.
+            runlog.event(
+                "scrape.description.backfill_throttled",
+                stage="scrape",
+                reason="search_rate_limited",
+                jobs_missing=len(missing),
+            )
 
         cap = int(getattr(self, "description_backfill_max", DESCRIPTION_BACKFILL_MAX))
         max_jobs = len(missing) if cap <= 0 else min(len(missing), cap)
