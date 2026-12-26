@@ -415,27 +415,30 @@ class Pipeline:
 
         Uses the configured per-run cap (DESCRIPTION_BACKFILL_MAX by default)
         and stops cleanly when the page reads themselves are rate limited.
-        A search-level 429 does not skip the whole pass (page reads can still
-        succeed); jobs that remain description-less are deferred by the
-        caller rather than classified from their title alone.
+        Called before the scrape for requeued unknown jobs (fresh quota) and
+        after it for new jobs; a search-level 429 skips the post-scrape pass
+        so new jobs wait for the pre-scrape prefetch at the start of the next
+        run. Jobs that remain description-less are deferred rather than
+        classified from their title alone.
         """
         if self.dry_run or not jobs:
             return 0
         missing = [j for j in jobs if not self._has_description(j)]
         if not missing:
             return 0
-        if getattr(self, "_scrape_description_rate_limited", False) and runlog:
-            # A search-level 429 does not mean individual page reads are
-            # blocked (empirically they often still succeed). Do not starve
-            # the whole queue by skipping backfill: attempt it within the
-            # normal cap; backfill_missing_descriptions stops on the first
-            # actual DescriptionRateLimited response.
-            runlog.event(
-                "scrape.description.backfill_throttled",
-                stage="scrape",
-                reason="search_rate_limited",
-                jobs_missing=len(missing),
-            )
+        if getattr(self, "_scrape_description_rate_limited", False):
+            # Immediately after a search burst that hit LinkedIn 429s, page
+            # reads are usually blocked too. Do not hammer them: new jobs
+            # stay deferred and are prefetched at the START of the next run
+            # (before the next scrape) when the quota is fresh.
+            if runlog:
+                runlog.event(
+                    "scrape.description.backfill_skipped",
+                    stage="scrape",
+                    reason="rate_limited",
+                    jobs_missing=len(missing),
+                )
+            return 0
 
         cap = int(getattr(self, "description_backfill_max", DESCRIPTION_BACKFILL_MAX))
         max_jobs = len(missing) if cap <= 0 else min(len(missing), cap)
@@ -461,6 +464,36 @@ class Pipeline:
                         jid,
                         MIN_CLASSIFY_DESCRIPTION_CHARS,
                     ),
+                )
+        return filled
+
+    def _prefetch_requeued_descriptions(self, conn, *, runlog=None) -> int:
+        """Fetch descriptions for requeued unknown jobs before scraping.
+
+        Runs when LinkedIn's page-read quota is freshest (before the search
+        burst for this cycle). Previously description backfill only ran after
+        the scrape, where search-level 429s blocked page reads and starved the
+        queue forever. Returns the number of descriptions filled.
+        """
+        if self.dry_run:
+            return 0
+        requeued = self._fetch_uncertain_jobs(conn)
+        if not requeued:
+            return 0
+        filled = self._backfill_descriptions(conn, requeued, runlog=runlog)
+        if filled:
+            conn.commit()
+            logger.info(
+                "Description prefetch: filled %d/%d requeued job(s) before scrape",
+                filled,
+                len(requeued),
+            )
+            if runlog:
+                runlog.event(
+                    "classify.requeue_description_backfill",
+                    stage="classify",
+                    requeued_jobs=len(requeued),
+                    filled=filled,
                 )
         return filled
 
@@ -725,6 +758,7 @@ class Pipeline:
         self._run_id = run_id
         self._llm_failed = 0
         self._deferred_ids = set()
+        self._scrape_description_rate_limited = False
         # A fresh budget for each run: the cap is per run, not per Pipeline.
         self._llm_budget = LlmBudget(self.max_llm_calls)
 
@@ -785,6 +819,18 @@ class Pipeline:
             # job would be re-sent (or lost) despite Telegram having accepted
             # it.
             conn.commit()
+
+            # --- Prefetch requeued descriptions before the scrape ---
+            # LinkedIn's page-read quota is freshest now. Requeued unknown
+            # jobs with no description get their bodies fetched before the
+            # next search burst can trip 429s. Classification happens after
+            # the scrape as usual; unless the flag was reset by an exception,
+            # this runs for every non-dry run.
+            if not self.dry_run:
+                try:
+                    self._prefetch_requeued_descriptions(conn, runlog=rl)
+                except Exception:  # best-effort: prefetch failure must not stop the run
+                    logger.exception("Description prefetch failed; continuing")
 
             # --- Scrape ---
             terms = self.config.get("search", {}).get("terms", ["intern"])

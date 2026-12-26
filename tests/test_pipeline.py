@@ -2080,8 +2080,10 @@ def test_blocked_company_hint_and_dedup_resolve_aliases(tmp_path):
     assert job_id(job["url"]) in dups
 
 
-def test_backfill_still_runs_when_search_was_rate_limited(monkeypatch, tmp_path):
-    """Search 429s must not starve description backfill for the whole queue."""
+def test_post_scrape_backfill_skips_when_search_was_rate_limited(
+    monkeypatch, tmp_path
+):
+    """After a throttled search burst, defer page reads to next run."""
     db_path = str(tmp_path / "jobs.db")
     conn = setup_database(db_path)
     pipe = Pipeline(
@@ -2091,33 +2093,68 @@ def test_backfill_still_runs_when_search_was_rate_limited(monkeypatch, tmp_path)
         dry_run=False,
     )
     pipe._scrape_description_rate_limited = True
-    called = {}
-
-    def fake_backfill(jobs, **kwargs):
-        called["max_jobs"] = kwargs.get("max_jobs")
-        for j in jobs:
-            j["description"] = "A real role description fetched from the page."
-        return len(jobs)
-
+    called = []
+    monkeypatch.setattr(
+        "src.pipeline.backfill_missing_descriptions",
+        lambda *a, **k: called.append(1) or 1,
+    )
     events = []
 
     class Log:
         def event(self, etype, **kwargs):
             events.append((etype, kwargs))
 
+    jobs = [{
+        "id": job_id("http://example.com/search-429"),
+        "title": "Analyst", "company": "GS", "location": "Hong Kong",
+        "url": "http://example.com/search-429", "description": "",
+    }]
+    assert pipe._backfill_descriptions(conn, jobs, runlog=Log()) == 0
+    assert called == []
+    assert any(e[0] == "scrape.description.backfill_skipped" for e in events)
+    conn.close()
+
+
+def test_pre_scrape_prefetch_drains_requeued_description_queue(
+    monkeypatch, tmp_path
+):
+    """Requeued unknown jobs are prefetched before the next scrape (fresh quota)."""
+    from src.db import store_job
+
+    db_path = str(tmp_path / "jobs.db")
+    conn = setup_database(db_path)
+    job = {
+        "title": "Analyst", "company": "GS", "location": "Hong Kong",
+        "url": "http://example.com/prefetch", "description": "",
+        "scraped_at": __import__("datetime").datetime.now().isoformat(),
+    }
+    store_job(conn, job)
+    jid = job_id(job["url"])
+    conn.execute("UPDATE jobs SET status='unknown' WHERE id=?", (jid,))
+    conn.commit()
+    pipe = Pipeline(_config(db_path), _validated([40203010]), no_ai=False)
+    called = {}
+    events = []
+
+    class Log:
+        def event(self, etype, **kwargs):
+            events.append((etype, kwargs))
+
+    def fake_backfill(jobs, **kwargs):
+        called["max_jobs"] = kwargs.get("max_jobs")
+        for j in jobs:
+            j["description"] = "A detailed finance internship description."
+        return len(jobs)
+
     monkeypatch.setattr(
         "src.pipeline.backfill_missing_descriptions", fake_backfill
     )
-    jobs = [{
-        "id": job_id("http://example.com/search-429"),
-        "title": "Analyst",
-        "company": "GS",
-        "location": "Hong Kong",
-        "url": "http://example.com/search-429",
-        "description": "",
-    }]
-    filled = pipe._backfill_descriptions(conn, jobs, runlog=Log())
+    filled = pipe._prefetch_requeued_descriptions(conn, runlog=Log())
     assert filled == 1
     assert called["max_jobs"] == 1
-    assert any(e[0] == "scrape.description.backfill_throttled" for e in events)
+    detail = conn.execute(
+        "SELECT description FROM jobs WHERE id=?", (jid,)
+    ).fetchone()[0]
+    assert "finance internship" in detail
+    assert any(e[0] == "classify.requeue_description_backfill" for e in events)
     conn.close()

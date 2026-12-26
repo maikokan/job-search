@@ -383,7 +383,7 @@ visible to agents). Historical session notes only — not code.
 ## Tests
 
 `tests/` exists and is the safety net: `uv run pytest` (the dev group is
-installed by `uv sync`). Current state: **580 passed, 8 xfailed**;
+installed by `uv sync`). Current state: **581 passed, 8 xfailed**;
 `ruff check src/ tests/` and `mypy src/` are clean.
 
 Eight tests are `xfail(strict=False, reason="…")`: each records a capability
@@ -664,11 +664,14 @@ what used to make this file and the code disagree.
   `backfill_missing_descriptions` fetches missing descriptions before
   classification up to `scrapers.description_backfill_max` (default 200,
   `DESCRIPTION_BACKFILL_MAX`). A search-level 429 sets
-  `scrape_stats.description_rate_limited` but no longer skips the whole
-  backfill pass (individual page reads often still succeed): the pipeline
-  emits `scrape.description.backfill_throttled` and runs the normal capped
-  backfill, which stops only on an actual `DescriptionRateLimited` page
-  response. Only the remaining description-less jobs are deferred. A job that still has no usable description is
+  `scrape_stats.description_rate_limited`; the post-scrape backfill is then
+  skipped (page reads are usually blocked after the search burst) and new jobs
+  are deferred. At the START of every non-dry run, before the next scrape,
+  `_prefetch_requeued_descriptions` fetches descriptions for requeued unknown
+  jobs while the page-read quota is fresh (up to the configured cap), commits
+  them, and emits `classify.requeue_description_backfill`; classification
+  after the scrape then consumes those refreshed rows. A failed prefetch is
+  logged and never stops the run. A job that still has no usable description is
   stored `unknown` with **no decision** and retried on a later run; it is
   never rejected from its title alone. The orphan backfill (`--backfill`)
   path also backfills descriptions first, uses the configured

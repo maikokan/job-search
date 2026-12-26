@@ -149,17 +149,19 @@
 
 - The first scheduled runs after rollout hit search-term LinkedIn 429 storms
   that set `description_rate_limited` and skipped the entire description
-  backfill, leaving all 541 newly scraped jobs in `unknown` with no decisions.
-  Search-level throttling now only logs `scrape.description.backfill_throttled`
-  and still attempts the capped backfill; the backfill stops on the first
-  actual rate-limited page read. Jobs that remain description-less are
-  deferred, as before; existing `unknown` rows are requeued on subsequent runs.
-  Added a regression test (`test_backfill_still_runs_when_search_was_rate_limited`).
+  backfill, leaving all newly scraped jobs in `unknown` with no decisions.
+  The pipeline now prefetches descriptions for requeued unknown jobs at the
+  START of every non-dry run, before the scrape, while the LinkedIn page-read
+  quota is fresh (`_prefetch_requeued_descriptions` ->
+  `classify.requeue_description_backfill`); post-scrape backfill remains
+  skipped when the search was throttled, so new jobs defer to the next run's
+  fresh-quota prefetch. Prefetch failures are logged, never fatal. Added
+  regression tests for both the post-scrape skip and pre-scrape prefetch.
 
 ### Tests and packaging
 
 - Package version `1.4.0`; `install.sh` completions updated. Test suite:
-  **580 passed, 8 xfailed**; `ruff check src/ tests/` and `mypy src/` are
+  **581 passed, 8 xfailed**; `ruff check src/ tests/` and `mypy src/` are
   clean. Added coverage for dry-run touching no DB, atomic config-write
   failure, malformed-config quick-save refusal, unusable-AI refusal,
   quiet-run requeue, alias blocked hints/canonical dedup, strict/empty evidence
